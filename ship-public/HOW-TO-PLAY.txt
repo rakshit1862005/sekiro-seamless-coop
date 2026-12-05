@@ -47,7 +47,8 @@ YOU NEED
 - The exact same CooP Sekiro mod build on every PC.
 - Windows (or Linux / Steam Deck with Proton; see LINUX / STEAM DECK below)
 - No mod loader (me3) needed!
-- No Steam needed for the default connection mode (Direct UDP).
+- The mod uses no Steam service. The Steam client must still be running in the
+  background, because Sekiro itself needs it to start.
 
 INSTALL (DRAG AND DROP)
 1. Extract/drag `coop_sekiro_launcher.exe` and the `CoopSekiro` folder
@@ -81,9 +82,11 @@ PLAYING (DIRECT UDP - DEFAULT)
    - Severed Thread = leave co-op
 4. The host rings the Kindred Bell to open the world. The top-left status line
    shows the connection state and codes.
-5. Joiners set `udp_host_address` to the host's address, then use the Kindred
-   Charm. How to get the address, including across different networks, is in
-   UDP-GUIDE.txt.
+5. Over the internet or a VPN (transport = udp, the default), joiners set
+   `udp_host_address` to the host's address, then use the Kindred Charm. How to
+   get the address, including across different networks, is in UDP-GUIDE.txt.
+   On the same network, set `transport = lan` on every PC instead. Nothing needs
+   typing; the Kindred Charm finds the host (see SAME NETWORK (LAN) in UDP-GUIDE.txt).
 6. Settings: CoopSekiro\sekiro_coop_settings.ini or Options > CooP Sekiro Settings
    in game. The .ini is re-read about every 2 seconds. Changing anything in
    [ADVANCED], or the password or name, restarts the connection.
@@ -122,19 +125,22 @@ Don't close the game from Task Manager unless it's frozen (so log.txt can
 record whether the game exited cleanly).
 
 CONNECTION MODES (CoopSekiro\sekiro_coop_settings.ini or Options > CooP Sekiro Settings)
-- `steam_invites = 0` with `transport = udp` (DEFAULT): Direct UDP. Steam is not
-  needed. Everyone sets the same `password = ...`. Details: UDP-GUIDE.txt.
-- `steam_invites = 1` with `transport = auto` (optional): Steam Invite mode.
-  Private invite-only Steam lobbies. Only invited Steam friends can join. It only
-  works when Sekiro is owned on Steam and Steam is running. The host rings the
-  Kindred Bell, then rings it a second time while waiting to open the Steam invite
-  menu. Invited friends accept the invite in their Steam Overlay ("Join Game").
+- `transport = udp` (DEFAULT): Internet (direct UDP), over the internet or a VPN.
+  Joiners put the host's join code in `udp_host_address`. Everyone sets the same
+  `password = ...`. Details: UDP-GUIDE.txt.
+- `transport = lan`: Same network (LAN), for PCs on the same router or Wi-Fi. Everyone
+  sets the same `password = ...` and `transport = lan` on every PC. The Kindred Charm
+  finds the host by itself. Details: UDP-GUIDE.txt.
+- In game: Options > CooP Sekiro Settings > Connection mode, "Internet (direct UDP)" or
+  "Same network (LAN)". Everyone uses the same value.
+- Old settings files with other transport values are treated as udp.
 
 DIRECT UDP (DEFAULT) - SHORT VERSION
 - Host: rings the Kindred Bell. When the router port opens, the status line shows
   `UDP host, join code A.B.C.D:28100 (saved to udp_join_code.txt)`. The code is
   also in CoopSekiro\udp_join_code.txt.
 - Joiners: set `udp_host_address = <host's code>` and use the Kindred Charm.
+- Same network: set `transport = lan` on every PC. Nothing to type; see UDP-GUIDE.txt.
 - Players on different networks: a virtual LAN (Tailscale, ZeroTier or Radmin VPN)
   is the easiest. Port forwarding and hole punching are the other options.
   See UDP-GUIDE.txt for all three, in the order to try them.

@@ -1,11 +1,12 @@
 COOP SEKIRO - DIRECT UDP CO-OP GUIDE
 ====================================
-Direct UDP is the default connection mode (transport = udp, steam_invites = 0).
-Use it for play across the internet, local LAN, or a virtual LAN. Steam is not needed.
-
-Steam Invite mode (steam_invites = 1, transport = auto) is optional. It only works
-when Sekiro is owned on Steam and Steam is running. Everyone in a session must use
-the same connection mode.
+Two connection modes. Set `transport` in CoopSekiro\sekiro_coop_settings.ini
+([ADVANCED]). Everyone in a session uses the same value.
+  transport = udp  (default)  Over the internet or a VPN. Joiners set udp_host_address.
+  transport = lan             Same network (same router or Wi-Fi). Nothing to type.
+The mod uses no Steam service. The Steam client only has to be running in the
+background, because Sekiro itself needs it to start.
+Older settings files with other transport values are treated as udp.
 
 BEFORE YOU START
 ----------------
@@ -37,10 +38,9 @@ Open `CoopSekiro\sekiro_coop_settings.ini` in Notepad and set:
   password = yourpassword
   player_name = YourName
 
-Check that `steam_invites = 0` (near the top of the file) and, under [ADVANCED],
-`transport = udp`. Both are already the defaults:
+Under [ADVANCED], check `transport`. The default is udp, for play over the internet
+or a VPN:
 
-  steam_invites = 0
   transport = udp
 
 Save the file.
@@ -49,15 +49,61 @@ Save the file.
   It is sent only as a hash. Only play with people you trust.
 - `player_name` is optional, but recommended so players don't all show up as
   "Wolf".
+- `transport` is `udp` (internet or VPN) or `lan` (same network). Use the same value
+  on every PC. In game: Options > CooP Sekiro Settings > Connection mode, labelled
+  "Internet (direct UDP)" or "Same network (LAN)".
 - Settings can also be changed in game under Options > CooP Sekiro Settings.
 - The mod re-reads the .ini file about every 2 seconds, without a restart.
 - Changing anything in [ADVANCED], or the password or name, restarts the connection.
   The exception is `udp_punch_peers`, which applies live.
 
-STEP 2: CONNECTING ACROSS DIFFERENT NETWORKS
---------------------------------------------
+SAME NETWORK (LAN) - NOTHING TO TYPE
+------------------------------------
+Use this when every PC is on the same network (same router or Wi-Fi).
+1. Everyone sets the same `password = ...`, and `transport = lan` on every PC.
+2. Host launches `coop_sekiro_launcher.exe`, loads their save, and rings the
+   Kindred Bell. The status line shows:
+
+       LAN host on 192.168.x.x port 28100 - waiting; Kindred Charm on your network finds this world
+
+3. Joiner launches `coop_sekiro_launcher.exe`, loads their save, and uses the
+   Kindred Charm. It finds the host by itself. While it looks, the status line shows:
+
+       searching your network for a companion's world... (N s; same password, transport = lan on both PCs)
+
+   and once it connects:
+
+       joining <name>'s world at <address> (LAN)...
+
+4. Nothing is sent to the internet in LAN mode: no STUN, no UPnP, no hole punching.
+5. If the host's status line says "N search(es) with another password", a joiner
+   with a different password is searching. Check the password on that PC.
+
+Not found? Check these, in order:
+- Both PCs use the same `password`.
+- `transport = lan` on both PCs.
+- Windows Firewall allows `sekiro.exe` on Private networks, and the network is set
+  to Private in Windows.
+- Some routers' guest Wi-Fi or "AP / client isolation" setting blocks PC-to-PC
+  traffic. Put both PCs on the same main network.
+- Fallback: the joiner types the host's LAN address (the 192.168.x.x part of the
+  host's status line) into `udp_host_address`, and keeps `transport = lan`.
+
+LATENCY
+-------
+- On a LAN the network adds about 1 ms.
+- In LAN mode the mod shortens its own smoothing buffers automatically:
+  `ghost_delay_ms` is capped at 33 ms and `enemy_delay_ms` at 50 ms. It also raises
+  the snapshot rates when 3 or more players are connected.
+- Over the internet those settings are used as written.
+- The other player's character is driven by their own game packets, which the mod
+  does not delay.
+
+STEP 2: CONNECTING ACROSS DIFFERENT NETWORKS (transport = udp)
+--------------------------------------------------------------
 Try these in this order. In options A and B every joiner uses the same host
 address and only the host has to be reachable. Option C needs each joiner's code.
+Same network? Use `transport = lan` instead (see SAME NETWORK (LAN) above).
 
 OPTION A - Virtual LAN (most reliable, no router settings)
   1. Everyone installs the same free VPN app (Tailscale, ZeroTier or Radmin VPN)
@@ -123,6 +169,9 @@ STATUS LINE MESSAGES (TOP LEFT)
   A strict-NAT player can still JOIN a host whose port is open.
 - When everyone uses a VPN (Option A), ignore the join code and any NAT warning on
   the status line: they describe the normal internet route. Use the VPN IP.
+- Kindred Charm in transport = udp with no udp_host_address set:
+  "Put the host's join code in udp_host_address (sekiro_coop_settings.ini) first, or
+  use transport = lan on the same network."
 
 STUN (PUBLIC ADDRESS LOOKUP)
 ----------------------------
@@ -132,6 +181,7 @@ STUN (PUBLIC ADDRESS LOOKUP)
 - Change the servers with `stun_servers = host:port, ...`.
 - `stun = 0` turns this off. Then join codes only come from UPnP, and joiners see
   no code of their own.
+- STUN is not used in LAN mode (`transport = lan`).
 
 Firewall: when Windows Firewall asks about Sekiro, allow it on Private AND Public
 networks (inbound UDP 28100 by default).
@@ -148,11 +198,13 @@ QUICK TROUBLESHOOTING
   Make sure `password = ...` is filled in and matches exactly on all PCs.
 - Stuck on "searching for host at ... (UDP)...":
   1. Make sure the host has already rung the Kindred Bell in-game.
-  2. Confirm EVERYONE has `transport = udp`.
+  2. Confirm everyone uses the same `transport`: `udp` for internet or VPN play,
+     `lan` for the same network.
   3. Check Windows Firewall allows `sekiro.exe` on Private and Public networks.
   4. Read the status line messages above. If the route is blocked, use Option A.
   5. Double-check `udp_host_address` for typos and make sure `udp_port` matches on
      everyone (default: 28100).
+- Same network, nothing found: see the "Not found?" checklist in SAME NETWORK (LAN).
 - Version or NG cycle error:
   Everyone must run the exact same CooP Sekiro mod build and be on the same NG
   cycle (or set `allow_cross_cycle = 1` on all PCs).
