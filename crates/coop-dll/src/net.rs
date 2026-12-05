@@ -269,6 +269,17 @@ struct UdpOpen {
     seeker: Option<LanSeeker>,
 }
 
+/// The LAN host's addresses for its status line: ordinary ones first, and link-local
+/// (169.254.x.x, an adapter without a network) left out when there is an ordinary one.
+fn lan_status_ips(mut ips: Vec<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    if ips.iter().any(|ip| !ip.is_link_local()) {
+        ips.retain(|ip| !ip.is_link_local());
+    }
+    ips.sort_by_key(|ip| (coop_net::lan::address_rank((*ip).into()), *ip));
+    ips.dedup();
+    ips
+}
+
 /// The display name: the setting, else "Wolf".
 fn display_name(cfg: &NetSettings) -> String {
     let set = cfg.player_name.trim();
@@ -1062,7 +1073,7 @@ impl Net {
         net.udp_peer = u.peer;
         net.nat = u.nat;
         if u.lan.is_some() {
-            net.lan_ips = coop_net::lan::local_ipv4s().into_iter().map(|(ip, _)| ip).collect();
+            net.lan_ips = lan_status_ips(coop_net::lan::local_ipv4s().into_iter().map(|(ip, _)| ip).collect());
         }
         net.lan_stats = u.lan;
         net.lan_seek = u.seeker.map(|s| (s, Instant::now()));
@@ -2043,6 +2054,17 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_status_shows_the_real_lan_address() {
+        let ip = |t: &str| t.parse::<Ipv4Addr>().unwrap();
+        // This PC: a cable-less adapter next to the Wi-Fi.
+        assert_eq!(lan_status_ips(vec![ip("169.254.83.107"), ip("192.168.1.15")]), vec![ip("192.168.1.15")]);
+        // Only a link-local address: shown (better than nothing).
+        assert_eq!(lan_status_ips(vec![ip("169.254.83.107")]), vec![ip("169.254.83.107")]);
+        assert_eq!(lan_status_ips(vec![ip("192.168.1.15"), ip("10.0.0.5"), ip("192.168.1.15")]), vec![ip("10.0.0.5"), ip("192.168.1.15")]);
+        assert!(lan_status_ips(Vec::new()).is_empty());
+    }
 
     fn found(public: &str, varies: Option<bool>) -> NatStatus {
         NatStatus::Found { public: public.parse().unwrap(), mapping_varies: varies }
