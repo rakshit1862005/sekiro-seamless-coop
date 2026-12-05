@@ -23,10 +23,6 @@ const WAIT_OBJECT_0: u32 = 0x0000_0000;
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONERROR: u32 = 0x0000_0010;
 const MB_ICONWARNING: u32 = 0x0000_0030;
-const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF;
-const HKEY_LOCAL_MACHINE: isize = -0x7FFF_FFFE;
-const KEY_READ: u32 = 0x20019;
-const REG_SZ: u32 = 1;
 const ERROR_ELEVATION_REQUIRED: u32 = 740;
 const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
 const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
@@ -128,26 +124,6 @@ unsafe extern "system" {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
-}
-
-#[link(name = "advapi32")]
-unsafe extern "system" {
-    fn RegOpenKeyExW(
-        hkey: isize,
-        sub_key: *const u16,
-        options: u32,
-        sam_desired: u32,
-        result: *mut isize,
-    ) -> i32;
-    fn RegQueryValueExW(
-        hkey: isize,
-        value_name: *const u16,
-        reserved: *mut u32,
-        kind: *mut u32,
-        data: *mut u8,
-        data_len: *mut u32,
-    ) -> i32;
-    fn RegCloseKey(hkey: isize) -> i32;
 }
 
 struct OwnedHandle(*mut c_void);
@@ -255,120 +231,14 @@ fn ensure_default_ini(dll_path: &Path) {
     }
 }
 
-fn read_reg_sz(root: isize, subkey: &str, value_name: &str) -> Option<String> {
-    let sub_w = to_wide(subkey);
-    let val_w = to_wide(value_name);
-    let mut hkey: isize = 0;
-    if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
-        return None;
-    }
-    let mut kind = 0u32;
-    let mut bytes = 0u32;
-    let status = unsafe {
-        RegQueryValueExW(hkey, val_w.as_ptr(), null_mut(), &mut kind, null_mut(), &mut bytes)
-    };
-    if status != 0 || kind != REG_SZ || bytes < 2 {
-        unsafe { RegCloseKey(hkey) };
-        return None;
-    }
-    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
-    let status2 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            val_w.as_ptr(),
-            null_mut(),
-            &mut kind,
-            buf.as_mut_ptr().cast(),
-            &mut bytes,
-        )
-    };
-    unsafe { RegCloseKey(hkey) };
-    if status2 != 0 {
-        return None;
-    }
-    let u16_len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..u16_len]))
-}
-
-/// Parses quoted VDF library paths from Steam's `libraryfolders.vdf`.
-fn parse_vdf_library_paths(content: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for line in content.lines() {
-        let parts: Vec<&str> = line.split('"').collect();
-        // Matches `"path"   "D:\\SteamLibrary"` or legacy `"1"   "D:\\SteamLibrary"`
-        if parts.len() >= 5 {
-            let key = parts[1].trim();
-            let val = parts[3].trim();
-            let is_path_key = key.eq_ignore_ascii_case("path")
-                || (!key.is_empty() && key.chars().all(|c| c.is_ascii_digit()));
-            if is_path_key && (val.contains(':') || val.starts_with('/') || val.starts_with("\\\\")) {
-                let unescaped = val.replace("\\\\", "\\");
-                let p = PathBuf::from(unescaped);
-                if !out.contains(&p) {
-                    out.push(p);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn find_steam_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let queries = [
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
-        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
-        (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
-    ];
-    for (hive, key, val) in queries {
-        if let Some(s) = read_reg_sz(hive, key, val) {
-            let p = PathBuf::from(s.replace('/', "\\"));
-            if p.exists() && !roots.contains(&p) {
-                roots.push(p);
-            }
-        }
-    }
-    roots
-}
-
-fn find_sekiro_in_steam() -> Option<PathBuf> {
-    for root in find_steam_roots() {
-        let mut libs = vec![root.clone()];
-        let vdf_path = root.join("steamapps").join("libraryfolders.vdf");
-        if let Ok(text) = fs::read_to_string(vdf_path) {
-            for p in parse_vdf_library_paths(&text) {
-                if !libs.contains(&p) {
-                    libs.push(p);
-                }
-            }
-        }
-        for lib in libs {
-            let candidate = lib
-                .join("steamapps")
-                .join("common")
-                .join("Sekiro")
-                .join(GAME_EXE_NAME);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// Locates `sekiro.exe` next to the launcher, in the parent folder, or via Steam library.
+/// Locates `sekiro.exe` next to the launcher or in the parent folder.
 fn find_game_exe(launcher_dir: &Path) -> Option<PathBuf> {
     let direct = launcher_dir.join(GAME_EXE_NAME);
     if direct.is_file() {
         return Some(direct);
     }
-    if let Some(parent) = launcher_dir.parent() {
-        let up = parent.join(GAME_EXE_NAME);
-        if up.is_file() {
-            return Some(up);
-        }
-    }
-    find_sekiro_in_steam()
+    let up = launcher_dir.parent()?.join(GAME_EXE_NAME);
+    up.is_file().then_some(up)
 }
 
 /// Returns true if the bytes look like the "Sekiro Online" mod's `dinput8.dll`.
@@ -623,6 +493,8 @@ fn launch() -> Result<(), String> {
         .parent()
         .ok_or_else(|| "Game executable has no parent directory.".to_string())?;
 
+    // Not for the mod (it uses no Steam service): Sekiro itself starts its Steam client
+    // library at boot and quits unless it knows its app id, which Steam would normally pass.
     let app_id_k = to_wide("SteamAppId");
     let game_id_k = to_wide("SteamGameId");
     let app_id_v = to_wide(SEKIRO_APP_ID);
@@ -766,33 +638,6 @@ mod tests {
         assert_eq!(find_game_exe(&root), Some(exe.clone()));
         assert_eq!(find_game_exe(&sub), Some(exe));
         fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn parses_vdf_library_paths() {
-        let sample = r#"
-"libraryfolders"
-{
-	"0"
-	{
-		"path"		"C:\\Program Files (x86)\\Steam"
-	}
-	"1"
-	{
-		"path"		"D:\\Games\\SteamLibrary"
-	}
-	"2"		"E:\\MoreGames"
-}
-"#;
-        let libs = parse_vdf_library_paths(sample);
-        assert_eq!(
-            libs,
-            vec![
-                PathBuf::from(r"C:\Program Files (x86)\Steam"),
-                PathBuf::from(r"D:\Games\SteamLibrary"),
-                PathBuf::from(r"E:\MoreGames"),
-            ]
-        );
     }
 
     #[test]

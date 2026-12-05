@@ -35,7 +35,7 @@ use crate::protocol::{
     NETAI_PACKET_HEADER, NetAiEntry, Packet, PostureState, ROSTER_KIND, RosterEntry, Snapshot, VERSION, decode_roster,
     decode_routed, encode, encode_roster, encode_routed, password_hash, peek_header, version_reject,
 };
-use crate::transport::{Datagram, steam_id_of};
+use crate::transport::Datagram;
 
 /// Most distinct raw packet types remembered for the per-type order check
 /// (the game uses about six per source; a peer cannot grow the map without bound).
@@ -182,7 +182,7 @@ struct PendingEvent {
 struct Link {
     addr: SocketAddr,
     slot: u8,
-    /// The peer's uid: from its Hello (host), else its SteamID64 from a Steam address, else 0.
+    /// The peer's uid: from its Hello (host), else 0.
     uid: u64,
     name: String,
     state: State,
@@ -227,7 +227,7 @@ impl Link {
         Self {
             addr,
             slot,
-            uid: steam_id_of(&addr).unwrap_or(0),
+            uid: 0,
             name: String::new(),
             state: State::Waiting,
             last_heard: now,
@@ -472,7 +472,7 @@ pub struct Session {
     role: Role,
     password_hash: u64,
     name: String,
-    /// Our uid (Steam: SteamID64; UDP: whatever the caller sets), sent in Hello.
+    /// Our uid (whatever the caller sets: a stable per-machine id), sent in Hello.
     uid: u64,
     /// Our slot: host 0, client the one from Welcome (`NO_SLOT` before).
     me: u8,
@@ -515,7 +515,7 @@ impl Session {
         Ok(Self::with_transport(Box::new(sock), role, password, name))
     }
 
-    /// A session over any datagram transport (Steam relay, tests). The transport must be non-blocking.
+    /// A session over any datagram transport (NAT / LAN wrappers, tests). The transport must be non-blocking.
     pub fn with_transport(sock: Box<dyn Datagram + Send>, role: Role, password: &str, name: &str) -> Self {
         let now = Instant::now();
         let mut s = Self {
@@ -563,8 +563,8 @@ impl Session {
         self.heard_gen = None;
     }
 
-    /// Switches the role of a session that has not met its peer yet (Steam: the lobby search
-    /// decides after the transport exists). Forgets every link, like a restart.
+    /// Switches the role of a session that has not met its peer yet. Forgets every link,
+    /// like a restart.
     pub fn set_role(&mut self, role: Role) {
         self.start_role(role, Instant::now());
     }
@@ -1834,7 +1834,7 @@ mod tests {
         assert!(pending(&h).is_empty());
     }
 
-    /// A transport that is not a socket: two in-memory queues, peers shown as Steam addresses.
+    /// A transport that is not a socket: two in-memory queues, peers shown as made-up addresses.
     struct Wire {
         me: u64,
         inbox: std::sync::Arc<std::sync::Mutex<VecDeque<(Vec<u8>, u64)>>>,
@@ -1843,41 +1843,54 @@ mod tests {
 
     impl Datagram for Wire {
         fn send_to(&self, buf: &[u8], to: SocketAddr) -> std::io::Result<usize> {
-            assert!(crate::transport::steam_id_of(&to).is_some());
+            assert_eq!(wire_id(&to), Some(if self.me == 7 { 9 } else { 7 }));
             self.peer_inbox.lock().unwrap().push_back((buf.to_vec(), self.me));
             Ok(buf.len())
         }
         fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
             let (data, from) = self.inbox.lock().unwrap().pop_front().ok_or(ErrorKind::WouldBlock)?;
             buf[..data.len()].copy_from_slice(&data);
-            Ok((data.len(), crate::transport::steam_addr(from)))
+            Ok((data.len(), wire_addr(from)))
         }
         fn local_addr(&self) -> std::io::Result<SocketAddr> {
-            Ok(crate::transport::steam_addr(self.me))
+            Ok(wire_addr(self.me))
         }
     }
 
+    /// The made-up address of wire end `id` (an IPv6 documentation address, port 0).
+    fn wire_addr(id: u64) -> SocketAddr {
+        SocketAddr::new(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, id as u16).into(), 0)
+    }
+
+    fn wire_id(addr: &SocketAddr) -> Option<u64> {
+        let SocketAddr::V6(v6) = addr else { return None };
+        let seg = v6.ip().segments();
+        (seg[..7] == [0x2001, 0xdb8, 0, 0, 0, 0, 0]).then_some(seg[7] as u64)
+    }
+
     #[test]
-    fn session_runs_over_a_custom_transport_with_steam_style_addresses() {
+    fn session_runs_over_a_custom_transport_with_made_up_addresses() {
         use std::sync::{Arc, Mutex};
         let (a, b) = (Arc::new(Mutex::new(VecDeque::new())), Arc::new(Mutex::new(VecDeque::new())));
         let wire = |me, inbox: &Arc<Mutex<VecDeque<(Vec<u8>, u64)>>>, peer: &Arc<Mutex<VecDeque<(Vec<u8>, u64)>>>| {
             Box::new(Wire { me, inbox: inbox.clone(), peer_inbox: peer.clone() })
         };
         let mut h = Session::with_transport(wire(7, &a, &b), Role::Host, "susi", "host");
-        let host_addr = crate::transport::steam_addr(7);
+        h.set_uid(7);
+        let host_addr = wire_addr(7);
         let mut c = Session::with_transport(wire(9, &b, &a), Role::Client { host: host_addr }, "susi", "client");
+        c.set_uid(9);
         let mut now = Instant::now();
         let (he, ce) = pump(&mut h, &mut c, &mut now, 3);
-        assert!(he.iter().any(|e| matches!(e, Event::Connected { peer, .. } if crate::transport::steam_id_of(peer) == Some(9))));
+        assert!(he.iter().any(|e| matches!(e, Event::Connected { peer, .. } if wire_id(peer) == Some(9))));
         assert!(ce.iter().any(|e| matches!(e, Event::Connected { name, .. } if name == "host")));
         assert_eq!(h.state(), State::Connected);
         assert_eq!(h.local_addr().unwrap(), host_addr);
-        // Steam peers' uids come from their addresses.
+        // The host learns the client's uid from its Hello; the Welcome carries no uid.
         assert!(he.contains(&Event::PeerJoined { slot: 1, uid: 9, name: "client".into() }));
-        assert!(ce.contains(&Event::PeerJoined { slot: 0, uid: 7, name: "host".into() }));
+        assert!(ce.contains(&Event::PeerJoined { slot: 0, uid: 0, name: "host".into() }));
         assert_eq!(h.peers(), vec![(1, 9, "client".to_string())]);
-        assert_eq!(c.peers(), vec![(0, 7, "host".to_string())]);
+        assert_eq!(c.peers(), vec![(0, 0, "host".to_string())]);
     }
 
     // --- Link and slot bookkeeping (multi-player shape, P1a) ---

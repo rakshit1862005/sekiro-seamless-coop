@@ -245,8 +245,8 @@ pub struct HkbEvent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Packet {
-    /// Client → host: join with the shared password's hash, our uid (Steam: SteamID64, UDP:
-    /// a stable per-machine id; 0 = unknown) and a display name.
+    /// Client → host: join with the shared password's hash, our uid (a stable per-machine
+    /// id; 0 = unknown) and a display name.
     Hello { password_hash: u64, uid: u64, name: String },
     /// Host → client: accepted as `slot` (1..=MAX_PEERS).
     Welcome { name: String, slot: u8 },

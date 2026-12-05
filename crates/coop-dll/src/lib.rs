@@ -83,7 +83,6 @@ mod statelog;
 mod talklock;
 mod spectate_cam;
 mod spectate_input;
-mod steam;
 mod stuck;
 #[cfg(feature = "testsync")]
 mod testsync;

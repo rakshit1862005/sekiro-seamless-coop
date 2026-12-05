@@ -1,26 +1,24 @@
 //!
 //! Settings come from `sekiro_coop_settings.ini` (`settings.rs`): a password (co-op
-//! stays off without one) and, under [ADVANCED], `transport` (auto | steam | udp) and
-//! `auto_connect`.
+//! stays off without one) and, under [ADVANCED], `transport` (udp | lan) and
+//! `auto_connect`. No Steam service is used: every player talks to the host directly.
 //!
 //! Who hosts and who joins is decided by the co-op items (`items.rs`, like Elden Ring
 //! Seamless Co-op): Kindred Bell hosts, Kindred Charm joins, Severed Thread leaves. The
 //! game starts solo; an item use sets the `INTENT` and asks for a reconnect, which drops
 //! this `Net` and builds a new one for that intent. `auto_connect = 1` keeps the old
-//! start-up behaviour (Steam `auto` role) until an item is used.
+//! start-up behaviour (host without `udp_host_address`, else join) until an item is used.
 //!
-//! - Steam (`steam.rs`): a lobby keyed by a hash of the password; the session runs over
-//!   ISteamNetworkingMessages. `auto` falls back to UDP when Steam cannot be used or no lobby
-//!   exists within `STEAM_FALLBACK_AFTER`.
-//! - UDP: the host listens on `udp_port` and opens it with UPnP (the join code goes to
-//!   `udp_join_code.txt`), the joiner connects to `udp_host_address`.
+//! - UDP (internet): the host listens on `udp_port` and opens it with UPnP; STUN finds its
+//!   internet address (the join code goes to `udp_join_code.txt`), and it can punch holes
+//!   toward joiners (`udp_punch_peers`). The joiner connects to `udp_host_address`.
 //! - Debug `loopback` runs host and client inside one game, with the remote side fed our
 //!   own snapshots delayed by `LOOPBACK_DELAY`: the puppet then replays you one second late.
 //!   That tests the whole pipeline on one PC. With the native remote option on it also
 //!   echoes the game's raw player packets, so the native remote (N1, native.rs) replays you
 //!   one second late over our UDP.
 //! - Debug `loopback_peers = k` (PLAN-MULTIPLAYER P2): k echo clients inside this game join
-//!   our own host session over in-memory queues (`Hub`, works under UDP and Steam), each
+//!   our own host session over in-memory queues (`Hub`, beside the real socket), each
 //!   replaying our snapshots and raw packets with its own delay (1 s, 1.25 s, ...), so one
 //!   machine exercises N peers and the host relay. With `loopback = 1` the first echo is the
 //!   old UDP one. Echoes only run while we host. Log: `net: connected to "loopback-echo-i"
@@ -42,14 +40,22 @@ use std::time::{Duration, Instant};
 use coop_net::nat::{NatHandle, NatStatus, NatTransport};
 use coop_net::upnp::{self, Mapping};
 use coop_net::{
-    DST_ALL, Datagram, Event, Inert, LeaveWhy, RejectReason, Role, Session, Snapshot, steam_addr, steam_id_of,
+    DST_ALL, Datagram, Event, Inert, LeaveWhy, RejectReason, Role, Session, Snapshot,
 };
 
 pub use crate::peers::PeerId;
 use crate::peers::MAX_PLAYERS;
 use crate::game::Chr;
-use crate::settings::{self, NetSettings, TransportSetting};
-use crate::steam::{self, Lobby, LobbyMode, Out, Want};
+use crate::settings::{self, NetSettings};
+
+/// What the co-op items (or `auto_connect`) ask of the session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Want {
+    /// `auto_connect = 1` without an item: host when `udp_host_address` is empty, else join.
+    Auto,
+    Host,
+    Join,
+}
 use crate::log;
 
 const LOOPBACK_DELAY: Duration = Duration::from_secs(1);
@@ -69,12 +75,6 @@ const TELEPORT_M: f32 = 8.0;
 /// off on one side) must not let them grow without bound.
 const MAX_DAMAGE_INBOX: usize = 1024;
 const MAX_GAME_INBOX: usize = 8192;
-/// transport = auto: if no lobby is settled (hosting or joined) this long after
-/// start, UDP is used instead.
-const STEAM_FALLBACK_AFTER: Duration = Duration::from_secs(15);
-/// How often a missing Steam API is looked up again (it appears once the game has
-/// logged in to Steam).
-const STEAM_RETRY_EVERY: Duration = Duration::from_secs(2);
 const DEFAULT_NAME: &str = "Wolf";
 /// The same refusal (ours or a joiner's) is shown at most this often (a client repeats its
 /// Hello every 500 ms).
@@ -85,7 +85,7 @@ const RELAY_LOG_EVERY: Duration = Duration::from_secs(60);
 const ECHO_DELAY_STEP: Duration = Duration::from_millis(250);
 /// In-memory echo queues hold at most this many datagrams (a stalled side drops the rest).
 const ECHO_QUEUE_MAX: usize = 4096;
-/// uid of echo peer i: `ECHO_UID | i` (never a SteamID64 or a machine uid).
+/// uid of echo peer i: `ECHO_UID | i` (never a machine uid).
 const ECHO_UID: u64 = 0xEC40_0000_0000_0000;
 
 /// Why there is no `Net` (for the status line).
@@ -129,38 +129,9 @@ const INTENT_HOST: u8 = 2;
 const INTENT_JOIN: u8 = 3;
 /// No item used since the game started: `auto_connect` decides.
 static INTENT: AtomicU8 = AtomicU8::new(INTENT_UNSET);
-/// Steam lobby ID accepted via Steam overlay invite (`GameLobbyJoinRequested_t`) or `+connect_lobby`.
-static INVITE_LOBBY: AtomicU64 = AtomicU64::new(0);
-/// Set when ringing Kindred Bell while already hosting in invite mode to pop Steam's invite UI.
-static OPEN_INVITE_OVERLAY: AtomicBool = AtomicBool::new(false);
-
-pub fn pending_invite_lobby() -> Option<u64> {
-    let id = INVITE_LOBBY.load(Ordering::Acquire);
-    (id != 0).then_some(id)
-}
-
-pub fn request_invite_overlay() {
-    OPEN_INVITE_OVERLAY.store(true, Ordering::Relaxed);
-}
-
-/// Records an accepted Steam overlay invite and restarts the session to join that lobby.
-pub fn accept_steam_invite(lobby_id: u64) {
-    if lobby_id == 0 {
-        return;
-    }
-    INVITE_LOBBY.store(lobby_id, Ordering::Release);
-    INTENT.store(INTENT_JOIN, Ordering::Release);
-    SESSION_GEN.fetch_add(1, Ordering::AcqRel);
-    log::line(&format!("net: accepted Steam invite to lobby ..{:04}, starting join", lobby_id % 10000));
-    settings::request_reconnect();
-}
-
 /// Sets the intent and reconnects: the frame task drops the current `Net` (a clean
-/// quit, the Steam lobby is left) and builds the next one with `Net::from_config`.
+/// quit) and builds the next one with `Net::from_config`.
 pub fn set_intent(intent: Intent) {
-    if matches!(intent, Intent::Solo | Intent::Host) {
-        INVITE_LOBBY.store(0, Ordering::Release);
-    }
     let v = match intent {
         Intent::Solo => INTENT_SOLO,
         Intent::Host => INTENT_HOST,
@@ -196,7 +167,7 @@ pub fn on_title() {
     crate::optmenu::on_title();
     SESSION_GEN.fetch_add(1, Ordering::AcqRel);
     let was = INTENT.load(Ordering::Acquire);
-    if INVITE_LOBBY.load(Ordering::Acquire) == 0 && (was == INTENT_HOST || was == INTENT_JOIN) {
+    if was == INTENT_HOST || was == INTENT_JOIN {
         INTENT.store(INTENT_SOLO, Ordering::Release);
     }
     TITLE_HOLD.store(true, Ordering::Release);
@@ -257,12 +228,9 @@ fn publish_link(l: Link) {
     LINK.store(v, Ordering::Relaxed);
 }
 
-/// A peer address for the log: Steam users are shortened, nothing else is hidden.
+/// A peer address for the log.
 fn peer_text(peer: &SocketAddr) -> String {
-    match steam_id_of(peer) {
-        Some(id) => format!("steam user ..{:04}", id % 10000),
-        None => peer.to_string(),
-    }
+    peer.to_string()
 }
 
 /// `ip` or `ip:port` (an IPv6 address needs the brackets with a port).
@@ -273,27 +241,12 @@ fn parse_udp_address(text: &str, default_port: u16) -> Option<SocketAddr> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RoleState {
-    /// Steam: the lobby search has not decided yet.
+    /// Not opened yet.
     Pending,
     Host,
     Client,
     /// Debug loopback: neither host nor client for the rest of the mod.
     Loopback,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Transport {
-    Udp,
-    Steam,
-}
-
-/// The Steam bring-up and lobby of a session that runs over Steam.
-struct SteamLink {
-    lobby: Option<Lobby>,
-    since: Instant,
-    next_load: Instant,
-    /// Why the Steam interfaces could not be found (yet).
-    error: Option<String>,
 }
 
 /// An opened UDP session.
@@ -307,17 +260,14 @@ struct UdpOpen {
     nat: Option<NatHandle>,
 }
 
-/// The display name: the setting, else the Steam name, else "Wolf".
-fn display_name(cfg: &NetSettings, api: Option<&steam::Api>) -> String {
+/// The display name: the setting, else "Wolf".
+fn display_name(cfg: &NetSettings) -> String {
     let set = cfg.player_name.trim();
-    if !set.is_empty() {
-        return set.to_owned();
-    }
-    api.and_then(|a| a.persona_name()).unwrap_or_else(|| DEFAULT_NAME.to_owned())
+    if set.is_empty() { DEFAULT_NAME.to_owned() } else { set.to_owned() }
 }
 
-/// Our uid in Hello over UDP: the same for this Windows user on this PC (a restarted game gets
-/// its slot back), never 0. A Steam session sends the SteamID64 instead. Under Proton every
+/// Our uid in Hello: the same for this Windows user on this PC (a restarted game gets
+/// its slot back), never 0. Under Proton every
 /// player is `steamuser` and every Steam Deck is called `steamdeck`: two Decks would share one
 /// uid, and the host gives a Hello with a known uid that player's slot (session.rs `by_uid`),
 /// so they would keep taking each other's slot. There a random id kept in the game's prefix
@@ -471,7 +421,7 @@ fn pop(q: &Queue, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
 }
 
 /// `loopback_peers`: the in-memory queues between our session and the echo peers. Shared by
-/// every transport our session gets (Steam bring-up, UDP fallback), so the echoes survive it.
+/// every transport our session gets, so the echoes survive a new socket.
 #[derive(Clone)]
 struct Hub {
     to_host: Queue,
@@ -644,7 +594,7 @@ pub struct PeerState {
     id: PeerId,
     name: String,
     epoch: u64,
-    /// The player behind this slot (SteamID64; 0 = unknown, UDP). A different one in the same
+    /// The player behind this slot (its uid from Hello; 0 = unknown). A different one in the same
     /// slot is a new player: nothing of the old one stays.
     uid: u64,
     rtt_ms: Option<u32>,
@@ -866,18 +816,11 @@ pub struct Net {
     role: RoleState,
     /// What the items (or `auto_connect`) asked for: host, join or the old auto role.
     want: Want,
-    transport: Transport,
     cfg: NetSettings,
-    /// Steam transport: bring-up and lobby (None for UDP).
-    steam: Option<SteamLink>,
     /// UDP joiner: the host's address, for the status line.
     udp_peer: Option<SocketAddr>,
     /// Shown on the status line when the session could not be opened.
     error: Option<String>,
-    /// Joiner: Steam found no host in time and there is no `udp_host_address` to fall back
-    /// to. Steam keeps searching; the status line says how to join over UDP instead (1.0.3:
-    /// before that it said "searching" forever, Nexus report 2026-10-30).
-    join_needs_address: bool,
     /// The name we send to the friend.
     own_name: String,
     /// UDP host only: UPnP result, filled by a background thread (can take seconds).
@@ -922,26 +865,6 @@ pub struct Net {
     quit_sent: bool,
 }
 
-/// True when this session should open Direct UDP immediately without touching Steam.
-fn should_open_udp_directly(cfg: &NetSettings, want: Want, invite_lobby: Option<u64>) -> bool {
-    if invite_lobby.is_some() {
-        return false;
-    }
-    if cfg.transport == TransportSetting::Udp {
-        return true;
-    }
-    cfg.transport == TransportSetting::Auto
-        && cfg.steam_invites
-        && want == Want::Join
-        && !cfg.udp_host_address.trim().is_empty()
-}
-
-/// True when `transport = auto` may fall back from Steam to Direct UDP.
-/// Never opens unauthenticated UDP if no password is set.
-fn can_fallback_to_udp(cfg: &NetSettings, invite_lobby: Option<u64>) -> bool {
-    invite_lobby.is_none() && cfg.transport == TransportSetting::Auto && !cfg.password.is_empty()
-}
-
 #[derive(Default)]
 pub enum UpnpState {
     #[default]
@@ -960,7 +883,6 @@ impl Net {
             log::line(&format!("wolf test: starting {test_count} in-process echo peer(s)"));
             return Some(Self::wolf_test_session(test_count));
         }
-        let invite_lobby = pending_invite_lobby();
         publish_link(Link::Off);
         // The items decide; with no item used yet `auto_connect = 1` gives the old auto role.
         let want = match INTENT.load(Ordering::Acquire) {
@@ -969,9 +891,7 @@ impl Net {
             INTENT_UNSET if cfg.auto_connect => Some(Want::Auto),
             _ => None,
         };
-        let direct_udp = want.is_some_and(|w| should_open_udp_directly(&cfg, w, invite_lobby));
-        let invite_only = !direct_udp && cfg.uses_steam_invites(invite_lobby.is_some());
-        if cfg.password.is_empty() && ((!invite_only && want.is_some()) || cfg.loopback) {
+        if cfg.password.is_empty() && (want.is_some() || cfg.loopback) {
             set_offline("password not set - edit sekiro_coop_settings.ini");
             return None;
         }
@@ -992,40 +912,22 @@ impl Net {
         if !echoes.is_empty() {
             log::line(&format!("net: {} loopback peer(s) will join while we host (loopback_peers)", echoes.len()));
         }
-        if direct_udp {
-            // The Steam name is only looked up when no name is set.
-            let steam_api = if cfg.player_name.trim().is_empty() { steam::Api::load().ok() } else { None };
-            let name = display_name(&cfg, steam_api.as_deref());
-            return match open_udp(&cfg, want, &name, hub.as_ref()) {
-                Ok(u) => {
-                    log::line(&format!("net: UDP, role {:?} ({want:?}), name {:?}", u.role, name));
-                    let mut net = Self::from_udp(cfg, u, name);
-                    net.want = want;
-                    net.hub = hub;
-                    net.echoes = echoes;
-                    Some(net)
-                }
-                Err(e) => {
-                    log::line(&format!("net: {e}"));
-                    set_offline(&e);
-                    None
-                }
-            };
+        let name = display_name(&cfg);
+        match open_udp(&cfg, want, &name, hub.as_ref()) {
+            Ok(u) => {
+                log::line(&format!("net: UDP, role {:?} ({want:?}), name {:?}", u.role, name));
+                let mut net = Self::from_udp(cfg, u, name);
+                net.want = want;
+                net.hub = hub;
+                net.echoes = echoes;
+                Some(net)
+            }
+            Err(e) => {
+                log::line(&format!("net: {e}"));
+                set_offline(&e);
+                None
+            }
         }
-        // Steam (or auto): the session is a placeholder until the Steam interfaces are found.
-        let now = Instant::now();
-        log::line(&format!("net: Steam transport, role {want:?} (transport {:?})", cfg.transport));
-        let name = display_name(&cfg, None);
-        let placeholder = Session::with_transport(wrap(Box::new(Inert), hub.as_ref()), Role::Host, &cfg.password, &name);
-        let mut net = Self::base(placeholder, cfg);
-        net.want = want;
-        net.own_name = name;
-        net.transport = Transport::Steam;
-        net.role = RoleState::Pending;
-        net.steam = Some(SteamLink { lobby: None, since: now, next_load: now, error: None });
-        net.hub = hub;
-        net.echoes = echoes;
-        Some(net)
     }
 
     fn wolf_test_session(count: usize) -> Self {
@@ -1062,12 +964,9 @@ impl Net {
             last_peer: None,
             role: RoleState::Pending,
             want: Want::Auto,
-            transport: Transport::Udp,
             cfg,
-            steam: None,
             udp_peer: None,
             error: None,
-            join_needs_address: false,
             own_name: DEFAULT_NAME.to_owned(),
             upnp: None,
             nat: None,
@@ -1127,147 +1026,8 @@ impl Net {
         }
     }
 
-    /// Steam bring-up, lobby and UDP fallback. Once per frame.
-    fn steam_tick(&mut self, now: Instant) {
-        let Some(mut link) = self.steam.take() else { return };
-        let connected = self.connected();
-        let invite_lobby = pending_invite_lobby();
-        let invite_mode = self.cfg.uses_steam_invites(invite_lobby.is_some());
-        // The Steam interfaces appear once the game has logged in; keep looking.
-        if link.lobby.is_none() && now >= link.next_load {
-            match steam::Api::load() {
-                Ok(api) => {
-                    let name = display_name(&self.cfg, Some(&api));
-                    let transport = Arc::new(steam::SteamTransport::new(api.clone()));
-                    let sock = wrap(Box::new(steam::SharedSteamTransport(transport.clone())), self.hub.as_ref());
-                    self.session = Session::with_transport(sock, Role::Host, &self.cfg.password, &name);
-                    self.session.set_uid(api.me);
-                    let want = self.want;
-                    let mode = if invite_mode {
-                        LobbyMode::InviteOnly { target: invite_lobby }
-                    } else {
-                        LobbyMode::Password
-                    };
-                    log::line(&format!("net: Steam ready, name {name:?}, lobby role {want:?}, mode {mode:?}"));
-                    self.own_name = name;
-                    let size = crate::tuning::max_players() as i32;
-                    link.lobby = Some(Lobby::new(api, transport, &self.cfg.password, want, mode, size));
-                    link.error = None;
-                }
-                Err(e) => {
-                    if link.error.as_deref() != Some(e.as_str()) {
-                        log::line(&format!("net: Steam interfaces not available yet: {e}"));
-                    }
-                    link.error = Some(e);
-                    link.next_load = now + STEAM_RETRY_EVERY;
-                }
-            }
-        }
-        if let Some(lobby) = link.lobby.as_mut() {
-            // max_players is live: a lobby we host follows it (Steam fixes the size at creation).
-            lobby.set_max_members(crate::tuning::max_players() as i32);
-            if OPEN_INVITE_OVERLAY.swap(false, Ordering::Relaxed) {
-                let _ = lobby.open_invite_overlay();
-            }
-            // The Steam users we have a live link to (uid = SteamID64 from the address).
-            let linked: Vec<u64> = self.session.peers().into_iter().map(|(_, uid, _)| uid).filter(|&u| u != 0).collect();
-            let out = lobby.tick(connected, &linked);
-            if lobby.take_full() {
-                self.notify_reject(RejectReason::Full, now);
-            }
-            if lobby.other_version() && !connected {
-                self.notify_reject(RejectReason::Version, now);
-            }
-            match out {
-                Some(Out::Hosting { secret }) => {
-                    self.role = RoleState::Host;
-                    self.session.set_password(&secret);
-                    for e in &mut self.echoes {
-                        e.session.set_password(&secret);
-                    }
-                    self.session.set_role(Role::Host);
-                    log::line("net: hosting through a Steam lobby");
-                }
-                Some(Out::JoinedHost { host, secret }) => {
-                    self.role = RoleState::Client;
-                    self.session.set_password(&secret);
-                    self.session.set_role(Role::Client { host: steam_addr(host) });
-                    log::line("net: joined a Steam lobby, connecting to its host");
-                }
-                Some(Out::InviteFailed(why)) => {
-                    INVITE_LOBBY.store(0, Ordering::Release);
-                    log::line(&format!("net: Steam invite failed: {why}"));
-                    crate::dialog::game_notice(why, crate::dialog::Importance::Membership, 8);
-                    set_intent(Intent::Solo);
-                }
-                Some(Out::HostLeft) => {
-                    log::line("net: left the Steam lobby, ending session");
-                    // Joined with the item (or Steam invite) and the host's lobby is gone: its world is closed.
-                    self.host_closed();
-                    self.role = RoleState::Pending;
-                    self.session.set_role(Role::Host);
-                    if invite_mode && self.want == Want::Join && INTENT.load(Ordering::Acquire) == INTENT_JOIN {
-                        INVITE_LOBBY.store(0, Ordering::Release);
-                        set_intent(Intent::Solo);
-                    }
-                }
-                None => {}
-            }
-        }
-        let settled = link.lobby.as_ref().is_some_and(|l| l.ready());
-        let hard_failed = link.lobby.as_ref().is_some_and(|l| l.hard_failed());
-        let timed_out = now.duration_since(link.since) >= STEAM_FALLBACK_AFTER;
-        if !settled && self.cfg.transport == TransportSetting::Auto && invite_lobby.is_none() && (hard_failed || timed_out) {
-            if can_fallback_to_udp(&self.cfg, invite_lobby) {
-                let why = link.lobby.as_ref().map(|l| l.status()).or(link.error.clone()).unwrap_or_default();
-                if self.fall_back_to_udp(&why) {
-                    return; // `link` (and its lobby search) is dropped here
-                }
-                // Joining by role without an address: UDP is no way out, Steam keeps trying.
-                link.since = now + Duration::from_secs(3600);
-            } else if hard_failed || (link.lobby.is_none() && timed_out) {
-                if self.error.is_none() {
-                    self.error = Some(
-                        "Steam unavailable - switch Connection mode to Direct UDP and set a password in sekiro_coop_settings.ini"
-                            .into(),
-                    );
-                }
-            }
-        }
-        self.steam = Some(link);
-    }
-
-    /// Steam did not work out in time: the same role over UDP. False if that is not possible.
-    fn fall_back_to_udp(&mut self, why: &str) -> bool {
-        let name = self.own_name.clone();
-        match open_udp(&self.cfg, self.want, &name, self.hub.as_ref()) {
-            Ok(u) => {
-                log::line(&format!("net: Steam not usable within {} s ({why}), falling back to UDP as {:?}", STEAM_FALLBACK_AFTER.as_secs(), u.role));
-                self.session = u.session;
-                self.role = u.role;
-                self.upnp = u.upnp;
-                self.udp_peer = u.peer;
-                self.nat = u.nat;
-                self.punch_gen = u64::MAX;
-                self.transport = Transport::Udp;
-                true
-            }
-            Err(e) => {
-                if self.want != Want::Join {
-                    log::line(&format!("net: UDP fallback failed: {e}"));
-                    self.error = Some(format!("Steam not usable and UDP failed: {e}"));
-                } else if !self.join_needs_address {
-                    log::line(&format!("net: no host found over Steam within {} s ({why}) and no UDP address set ({e}): still searching Steam", STEAM_FALLBACK_AFTER.as_secs()));
-                    self.join_needs_address = true;
-                }
-                false
-            }
-        }
-    }
-
-    /// We joined with Kindred Charm and the host closed its world (Bye, or its Steam
-    /// lobby is gone): co-op ends for us too, we stay in our own world. Only after we
-    /// were connected once; a lobby that never answered is searched again instead.
+    /// We joined with Kindred Charm and the host closed its world (Bye): co-op ends for us
+    /// too, we stay in our own world. Only after we were connected once.
     fn host_closed(&mut self) {
         if !self.connected_once || (self.want != Want::Join && self.role != RoleState::Client) {
             return;
@@ -1275,7 +1035,6 @@ impl Net {
         if INTENT.load(Ordering::Acquire) == INTENT_SOLO {
             return;
         }
-        INVITE_LOBBY.store(0, Ordering::Release);
         let host = self.peer_name().map(str::to_owned).unwrap_or_else(|| "The host".into());
         log::line(&format!("net: {host} closed their world, ending co-op"));
         crate::dialog::game_notice(format!("{host} closed their world. Co-op has ended."), crate::dialog::Importance::Membership, 8);
@@ -1296,7 +1055,6 @@ impl Net {
     /// Call every frame with the local player (None while loading/in menus).
     pub fn on_frame(&mut self, player: Option<Chr>, anim: i32, motion: &mut crate::motion::Motion) {
         let now = Instant::now();
-        self.steam_tick(now);
         self.nat_tick();
 
         self.hkb_inbox.clear();
@@ -1313,7 +1071,7 @@ impl Net {
             self.on_event(e, now);
         }
         self.host_housekeeping(now);
-        // Links can also drop without an event (Steam `set_role`): follow the session.
+        // Links can also drop without an event: follow the session.
         for p in self.slots.iter_mut().flatten() {
             p.connected = self.session.link_state(p.id.slot()) == Some(coop_net::State::Connected);
             p.rtt_ms = self.session.peer_rtt_ms(p.id.slot());
@@ -1401,7 +1159,7 @@ impl Net {
         }
 
         // Echo peers: receive our own snapshots (and raw game packets), send them back later.
-        // Only while we host (a Steam session decides its role after start).
+        // Only while we host.
         if matches!(self.role, RoleState::Host | RoleState::Loopback) {
             for e in &mut self.echoes {
                 e.tick(now);
@@ -1522,8 +1280,7 @@ impl Net {
             Event::PeerJoined { slot, uid, name } => {
                 let Some(id) = peer(slot) else { return };
                 // A dump from the previous link is not this peer's current world, and one
-                // from a slot no longer linked (Steam: the lobby role switched within this
-                // Net) belongs to nobody here. One link (P1): every queued bulk goes, as v7.5
+                // from a slot no longer linked belongs to nobody here. One link (P1): every queued bulk goes, as v7.5
                 // cleared them all on `Connected`.
                 if self.is_client() && id.is_host() {
                     self.game_inbox.clear();
@@ -1721,10 +1478,7 @@ impl Net {
     pub fn status_text(&self) -> String {
         use coop_net::State;
         let age = self.compat().and_then(|p| p.remote).map(|(at, _)| Instant::now().duration_since(at).as_millis());
-        let label = match self.transport {
-            Transport::Udp => "UDP",
-            Transport::Steam => "Steam",
-        };
+        let label = "UDP";
         match self.session.state() {
             // 3+ players: every peer's name (and ping where it has its own link).
             State::Connected if self.peer_count() > 1 => {
@@ -1753,32 +1507,6 @@ impl Net {
     fn waiting_text(&self) -> String {
         if let Some(e) = &self.error {
             return e.clone();
-        }
-        if let Some(link) = &self.steam {
-            let in_lobby = link.lobby.as_ref().is_some_and(|l| l.ready());
-            if self.join_needs_address && !in_lobby {
-                return "host not found over Steam - to join over UDP, put the host's join code \
-                        (udp_join_code.txt) in udp_host_address in sekiro_coop_settings.ini"
-                    .into();
-            }
-            return match (&link.lobby, &link.error) {
-                (Some(lobby), _)
-                    if lobby.ready()
-                        && self.role == RoleState::Host
-                        && self.cfg.uses_steam_invites(pending_invite_lobby().is_some()) =>
-                {
-                    "hosting (Steam) - use Kindred Bell again to invite friends".into()
-                }
-                (Some(lobby), _) if lobby.ready() && self.role == RoleState::Host => {
-                    "hosting - waiting for a companion (Steam)".into()
-                }
-                (Some(lobby), _) if self.want == Want::Join && !lobby.ready() && lobby.status().starts_with("searching") => {
-                    "searching for host... (Steam)".into()
-                }
-                (Some(lobby), _) => lobby.status(),
-                (None, Some(e)) => format!("waiting for Steam ({e})"),
-                (None, None) => "connecting to Steam...".into(),
-            };
         }
         match self.role {
             RoleState::Host => self.join_info().unwrap_or_else(|| "hosting - waiting for a companion".into()),
@@ -2030,11 +1758,6 @@ impl Net {
 impl Drop for Net {
     fn drop(&mut self) {
         self.quit();
-        if let Some(link) = &mut self.steam
-            && let Some(lobby) = &mut link.lobby
-        {
-            lobby.leave();
-        }
         // No session any more: stop teeing our player's packets.
         crate::native::set_forward(0);
         publish_link(Link::Off);
@@ -2068,7 +1791,7 @@ impl Net {
     }
 
     /// True while this player has opened a host world (Kindred Bell active), even with
-    /// zero companions connected yet or while the Steam lobby is still being created.
+    /// zero companions connected yet.
     pub fn is_hosting_open(&self) -> bool {
         self.role == RoleState::Host || self.want == Want::Host
     }
@@ -2076,7 +1799,7 @@ impl Net {
     /// Hosting over UDP: the friend can fetch the test build over HTTP from here.
     #[cfg(feature = "testsync")]
     pub fn serves_updates(&self) -> bool {
-        self.role == RoleState::Host && self.transport == Transport::Udp && self.steam.is_none()
+        self.role == RoleState::Host
     }
 
     pub fn take_enemy_states_from(&mut self) -> Vec<(PeerId, coop_net::EnemyState)> {
@@ -2445,8 +2168,8 @@ mod tests {
         assert!(travel.update(Some(Chr(2)), Some(100), false)); // streamed respawn
     }
 
-    /// `loopback_peers`: echo sessions join a host whose real transport is dead (Inert, as a
-    /// Steam session before Steam is up) through the hub alone, and data flows both ways and
+    /// `loopback_peers`: echo sessions join a host whose real transport is dead (Inert)
+    /// through the hub alone, and data flows both ways and
     /// between them through the host. (EchoPeer::tick is not run: it writes the game log.)
     #[test]
     fn hub_echo_peers_join_our_host_session_beside_its_transport() {
@@ -2496,34 +2219,5 @@ mod tests {
         p.on_snapshot(t0, Snapshot { want_raw: true, ..snap(1, false) });
         assert!(p.wants_raw_at(t0 + Duration::from_secs(1)));
         assert!(!p.wants_raw_at(t0 + Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn direct_udp_and_fallback_respect_transport_password_and_invites() {
-        // This build's default (transport = udp): Direct UDP at once for both roles.
-        assert!(should_open_udp_directly(&NetSettings::default(), Want::Host, None));
-        assert!(should_open_udp_directly(&NetSettings::default(), Want::Join, None));
-        let base = NetSettings { steam_invites: true, transport: TransportSetting::Auto, ..Default::default() };
-        // Auto + Steam Invites: Steam first for host, direct UDP only when Join has udp_host_address.
-        assert!(!should_open_udp_directly(&base, Want::Host, None));
-        assert!(!should_open_udp_directly(&base, Want::Join, None));
-        let join_addr = NetSettings { udp_host_address: "192.168.1.10:28100".into(), ..base.clone() };
-        assert!(should_open_udp_directly(&join_addr, Want::Join, None));
-        assert!(!should_open_udp_directly(&join_addr, Want::Host, None));
-        assert!(!should_open_udp_directly(&join_addr, Want::Join, Some(12345)));
-
-        // Explicit transport = udp opens Direct UDP immediately even when steam_invites = 1.
-        let udp = NetSettings { transport: TransportSetting::Udp, ..base.clone() };
-        assert!(should_open_udp_directly(&udp, Want::Host, None));
-        assert!(should_open_udp_directly(&udp, Want::Join, None));
-        assert!(!should_open_udp_directly(&udp, Want::Join, Some(12345)));
-
-        // Auto fallback to UDP requires a non-empty password and no active Steam invite.
-        assert!(!can_fallback_to_udp(&base, None));
-        let with_pw = NetSettings { password: "secret".into(), ..base };
-        assert!(can_fallback_to_udp(&with_pw, None));
-        assert!(!can_fallback_to_udp(&with_pw, Some(12345)));
-        let steam_only = NetSettings { transport: TransportSetting::Steam, ..with_pw };
-        assert!(!can_fallback_to_udp(&steam_only, None));
     }
 }

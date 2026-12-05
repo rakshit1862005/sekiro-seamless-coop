@@ -412,7 +412,7 @@ pub static NATIVE_SESSION_STAGE: AtomicU8 = AtomicU8::new(4);
 
 /// Settings file `max_players` ([ADVANCED]): players in the host's world, the host
 /// included (2..=6, `peers::MAX_PLAYERS`). Lobby size and the session's slot limit
-/// (steam.rs, coop-net `set_max_peers(max_players - 1)`); read when the world opens.
+/// (coop-net `set_max_peers(max_players - 1)`); read when the world opens.
 pub static MAX_PLAYERS: AtomicU8 = AtomicU8::new(6);
 /// `relay_snapshot_hz` ([DEBUG]): host, the rate at which one client's snapshots are
 /// forwarded to the other clients.

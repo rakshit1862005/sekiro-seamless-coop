@@ -7,7 +7,7 @@
 //! at game start only (the hooks cannot be removed again).
 //!
 //! Layout: `password` and `player_name` on top, then [GAMEPLAY], [DISPLAY], [ADVANCED]
-//! (transport, UDP, `auto_connect`) and [DEBUG]. Keys are found wherever they are (the
+//! (transport udp | lan, UDP, `auto_connect`) and [DEBUG]. Keys are found wherever they are (the
 //! sections are only for the reader), so older files with a [NETWORK] section keep
 //! working; unknown keys such as the old `role` are ignored.
 //!
@@ -75,9 +75,10 @@ pub fn my_code_path() -> PathBuf {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportSetting {
-    Auto,
-    Steam,
+    /// Direct UDP over the internet (or a VPN): joiners type the host's join code.
     Udp,
+    /// Same network: joiners find the host by LAN broadcast, nothing goes to the internet.
+    Lan,
 }
 
 /// The network keys (top section and [ADVANCED], plus the debug loopback). A change
@@ -85,10 +86,8 @@ pub enum TransportSetting {
 /// file's `role` key is ignored like any unknown key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetSettings {
-    /// 1 = private Steam invite-only lobbies (no password required); 0 (default) = password / UDP mode.
-    pub steam_invites: bool,
     pub password: String,
-    /// Empty = the Steam name, else "Wolf" (resolved by `net`).
+    /// Empty = "Wolf" (resolved by `net`).
     pub player_name: String,
     pub transport: TransportSetting,
     pub udp_host_address: String,
@@ -107,12 +106,6 @@ pub struct NetSettings {
 }
 
 impl NetSettings {
-    /// True when Steam Invite mode governs item actions / lobby creation.
-    /// Explicit `transport = udp` switches straight to Direct UDP unless a Steam overlay invite was just accepted.
-    pub fn uses_steam_invites(&self, has_invite: bool) -> bool {
-        has_invite || (self.steam_invites && self.transport != TransportSetting::Udp)
-    }
-
     /// The STUN servers a UDP session asks (none with `stun = 0`).
     pub fn stun_server_list(&self) -> Vec<String> {
         if !self.stun {
@@ -132,7 +125,6 @@ impl NetSettings {
 impl Default for NetSettings {
     fn default() -> Self {
         Self {
-            steam_invites: false,
             password: String::new(),
             player_name: String::new(),
             transport: TransportSetting::Udp,
@@ -177,32 +169,25 @@ const DEFAULT_WOLF_RIM_STRENGTH: u8 = 18;
 static WOLF_RIM_STRENGTH: AtomicU8 = AtomicU8::new(DEFAULT_WOLF_RIM_STRENGTH);
 /// `observe` as read at start-up.
 static OBSERVE_AT_START: AtomicBool = AtomicBool::new(true);
-/// Lock-free mirror of `NetSettings::steam_invites` and `NetSettings::transport` for per-frame UI/item reads.
-static STEAM_INVITES: AtomicBool = AtomicBool::new(false);
-/// 0 = Auto, 1 = Steam, 2 = Udp.
-static TRANSPORT: AtomicU8 = AtomicU8::new(2);
+/// Lock-free mirror of `NetSettings::transport` for per-frame UI/item reads: 0 = Udp, 1 = Lan.
+static TRANSPORT: AtomicU8 = AtomicU8::new(0);
 /// `udp_punch_peers` (live, no reconnect): a counter bumped on every change, and the text.
 static PUNCH_PEERS: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
 fn store_net_atomics(net: &NetSettings) {
-    STEAM_INVITES.store(net.steam_invites, Relaxed);
     TRANSPORT.store(
         match net.transport {
-            TransportSetting::Auto => 0,
-            TransportSetting::Steam => 1,
-            TransportSetting::Udp => 2,
+            TransportSetting::Udp => 0,
+            TransportSetting::Lan => 1,
         },
         Relaxed,
     );
 }
 
-#[allow(dead_code)]
-pub fn steam_invites() -> bool {
-    STEAM_INVITES.load(Relaxed)
-}
-
-pub fn uses_steam_invites() -> bool {
-    STEAM_INVITES.load(Relaxed) && TRANSPORT.load(Relaxed) != 2
+/// `transport = lan` (read every frame by the items).
+#[allow(dead_code)] // LAN mode: used by items.rs in the next step
+pub fn lan_mode() -> bool {
+    TRANSPORT.load(Relaxed) == 1
 }
 
 pub fn net() -> NetSettings {
@@ -410,18 +395,21 @@ impl Ini {
 }
 
 fn parse_net(ini: &Ini, warn: &mut Vec<String>) -> NetSettings {
-    // Default: direct UDP (works without Steam and across networks).
+    // Default: direct UDP across networks. Steam is not used any more: an old `auto` /
+    // `steam` means udp.
     let transport = match ini.text("transport").to_lowercase().as_str() {
-        "auto" => TransportSetting::Auto,
-        "steam" => TransportSetting::Steam,
-        "" | "udp" => TransportSetting::Udp,
+        "" | "udp" | "internet" => TransportSetting::Udp,
+        "lan" => TransportSetting::Lan,
+        old @ ("auto" | "steam") => {
+            warn.push(format!("transport = {old}: Steam is not used any more, using udp"));
+            TransportSetting::Udp
+        }
         other => {
-            warn.push(format!("transport = {other:?} is not auto/steam/udp, using udp"));
+            warn.push(format!("transport = {other:?} is not udp / lan, using udp"));
             TransportSetting::Udp
         }
     };
     NetSettings {
-        steam_invites: ini.flag("steam_invites", false, warn),
         password: ini.text("password"),
         player_name: ini.text("player_name"),
         transport,
@@ -588,22 +576,17 @@ const TEMPLATE: &str = "\
 ; How to play together: after the tutorial, rest at the Dilapidated Temple idol to
 ; receive the three co-op items (Goods):
 ;   Kindred Bell   = open your world (host).
-;   Kindred Charm  = find your friend's world and join it (when steam_invites = 0).
+;   Kindred Charm  = find your friend's world and join it.
 ;   Severed Thread = leave co-op / close your world.
 
-; 0 (default) = Password / UDP mode: everyone uses the same password below. The host opens
-;     their world with Kindred Bell, friends join with Kindred Charm over direct UDP. Works
-;     without Steam and between different networks (see the ADVANCED section and UDP-GUIDE.txt).
-; 1 = Steam Invite mode (needs Sekiro owned on Steam, with Steam running): Kindred Bell opens
-;     a private invite-only lobby, ringing it again opens the Steam Invite menu, and friends
-;     join by accepting the invite in Steam. No password is required.
-steam_invites = 0
+; Players connect to each other directly, over the internet or on the same network:
+; see `transport` in the ADVANCED section, and UDP-GUIDE.txt.
 
-; Password for co-op. Required in UDP mode: co-op stays off while it is empty, and only
-; players with the same password can join. Use a long random one: on the internet it is the
-; only thing that keeps strangers out. It is never sent as text, only as a hash.
+; Password for co-op. Required: co-op stays off while it is empty, and only players with the
+; same password can join. Use a long random one: on the internet it is the only thing that
+; keeps strangers out. It is never sent as text, only as a hash.
 password = @PASSWORD@
-; Name shown above your head. Empty = your Steam name (Wolf without Steam).
+; Name shown above your head. Empty = Wolf.
 player_name = @NAME@
 
 [GAMEPLAY]
@@ -823,9 +806,11 @@ native_notices = 0
 [ADVANCED]
 ; Changing anything here (or the password / name) restarts the connection, except
 ;     udp_punch_peers, which applies at once.
-; udp (default) = Direct UDP only (connects immediately, requires a password; no Steam needed).
-; auto = Steam first, then Direct UDP after 15 s if Steam lobbies are unavailable and a
-;     password is set. steam = Steam only. Can also be switched in-game in Options > CooP Sekiro Settings.
+; udp (default) = over the internet (or a VPN): joiners put the host's join code in
+;     udp_host_address below.
+; lan = same network (one home, a LAN party): Kindred Charm finds the host's world by itself,
+;     nothing to type, and nothing is sent to the internet (no STUN, no UPnP).
+; Everyone uses the same value. Can also be switched in-game in Options > CooP Sekiro Settings.
 transport = @TRANSPORT@
 ; Joining over UDP: the host's join code, e.g. 203.0.113.7:28100 (the host's status line
 ;     shows it, and it is saved to udp_join_code.txt next to this file). When you all use a
@@ -859,7 +844,7 @@ native_session = 1
 ;     4 = + doors / levers (experimental). Same value on both machines.
 native_session_stage = 4
 ; Host: how many players your world takes, you included (2..6). 3 or more is
-;     not tested live with 3+ PCs yet. A changed value also resizes your Steam lobby.
+;     not tested live with 3+ PCs yet.
 max_players = 6
 ; Host: the native session (native_session = 1) runs while your world has at most
 ;     this many players (2..6); with more, this mod's own enemy sync for everyone.
@@ -1021,8 +1006,7 @@ fn load_text() -> Option<String> {
 
 fn describe(n: &NetSettings) -> String {
     format!(
-        "steam_invites {}, transport {:?}, udp {}:{}, stun {}, name {:?}, password {}, auto_connect {}, loopback {}, loopback_peers {}",
-        n.steam_invites,
+        "transport {:?}, udp {}:{}, stun {}, name {:?}, password {}, auto_connect {}, loopback {}, loopback_peers {}",
         n.transport,
         if n.udp_host_address.is_empty() { "-" } else { n.udp_host_address.as_str() },
         n.udp_port,
@@ -1313,13 +1297,15 @@ mod tests {
         let mut warn = Vec::new();
         let net = parse_net(&ini, &mut warn);
         assert_eq!(net.password, "a = b ; c");
-        assert_eq!(net.transport, TransportSetting::Steam);
+        // Steam is gone: an old `transport = steam` falls back to udp, with a warning.
+        assert_eq!(net.transport, TransportSetting::Udp);
+        assert!(warn.iter().any(|w| w.contains("Steam is not used")), "{warn:?}");
         assert_eq!(net.udp_port, 65535);
         assert!(!net.auto_connect);
         assert!(ini.flag("vsync", false, &mut warn));
         assert!(ini.flag("share_loot", true, &mut warn));
         assert!(ini.flag("boss_reward", true, &mut warn));
-        assert_eq!(warn.len(), 1);
+        assert_eq!(warn.len(), 2);
     }
 
     /// A settings file from before the items ([NETWORK] section, `role`): every key it
@@ -1449,41 +1435,25 @@ mod tests {
     }
 
     #[test]
-    fn steam_invites_defaults_off_and_toggles_on() {
+    fn transport_is_udp_or_lan_and_old_steam_keys_are_ignored() {
         let mut warn = Vec::new();
-        assert!(!parse_net(&Ini::parse(""), &mut warn).steam_invites);
-        assert!(!parse_net(&Ini::parse(&default_text()), &mut warn).steam_invites);
-        assert!(!parse_net(&Ini::parse("steam_invites = 0\n"), &mut warn).steam_invites);
-        assert!(parse_net(&Ini::parse("steam_invites = 1\n"), &mut warn).steam_invites);
+        assert_eq!(parse_net(&Ini::parse("transport = lan\n"), &mut warn).transport, TransportSetting::Lan);
+        assert_eq!(parse_net(&Ini::parse("transport = LAN\n"), &mut warn).transport, TransportSetting::Lan);
+        assert_eq!(parse_net(&Ini::parse("transport = udp\n"), &mut warn).transport, TransportSetting::Udp);
+        assert_eq!(parse_net(&Ini::parse("transport = internet\n"), &mut warn).transport, TransportSetting::Udp);
+        // An old file: steam_invites is an unknown key now, and changes nothing.
+        let old = parse_net(&Ini::parse("steam_invites = 1\npassword = x\n"), &mut warn);
+        assert_eq!(old, NetSettings { password: "x".into(), ..Default::default() });
         assert!(warn.is_empty(), "{warn:?}");
+        assert!(!default_text().contains("steam_invites"));
     }
 
-    #[test]
-    fn uses_steam_invites_respects_explicit_udp_and_pending_invites() {
-        // The default (Direct UDP, no Steam invites) only follows an accepted invite.
-        assert!(!NetSettings::default().uses_steam_invites(false));
-        assert!(NetSettings::default().uses_steam_invites(true));
-
-        let auto_inv = NetSettings { steam_invites: true, transport: TransportSetting::Auto, ..Default::default() };
-        assert!(auto_inv.uses_steam_invites(false));
-        assert!(auto_inv.uses_steam_invites(true));
-
-        let udp = NetSettings { transport: TransportSetting::Udp, ..Default::default() };
-        assert!(!udp.uses_steam_invites(false));
-        assert!(udp.uses_steam_invites(true));
-
-        let pass = NetSettings { steam_invites: false, transport: TransportSetting::Auto, ..Default::default() };
-        assert!(!pass.uses_steam_invites(false));
-        assert!(pass.uses_steam_invites(true));
-    }
-
-    /// The top of the generated file is what a player needs: `steam_invites`, the password and the
-    /// name come before every section, [ADVANCED] and [DEBUG] are last and nothing names a role.
+    /// The top of the generated file is what a player needs: the password and the name come
+    /// before every section, [ADVANCED] and [DEBUG] are last and nothing names a role.
     #[test]
     fn default_file_layout() {
         let t = default_text();
         let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("{s} missing"));
-        assert!(at("steam_invites =") < at("[GAMEPLAY]"));
         assert!(at("password =") < at("[GAMEPLAY]"));
         assert!(at("player_name =") < at("[GAMEPLAY]"));
         assert!(at("[GAMEPLAY]") < at("[DISPLAY]") && at("[DISPLAY]") < at("[ADVANCED]") && at("[ADVANCED]") < at("[DEBUG]"));
