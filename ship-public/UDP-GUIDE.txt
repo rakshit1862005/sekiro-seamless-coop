@@ -87,7 +87,8 @@ OPTION B - Open port on the host (UPnP, or a manual port forward)
 
      and use the Kindred Charm.
   4. If UPnP is off on the router, the host can forward UDP 28100 to their PC by
-     hand in the router settings, then share the same code.
+     hand in the router settings, then share <host's public IP>:28100 (the IP part
+     of the join code, with port 28100).
 
 OPTION C - Hole punching (no VPN, no port forwarding; works with most home routers)
   1. Host rings the Kindred Bell and sends the join code from the status line (or
@@ -118,7 +119,10 @@ STATUS LINE MESSAGES (TOP LEFT)
 - "your router has no public IP (carrier-grade NAT)": port forwarding cannot work.
   Use Option C or Option A.
 - "WARNING: strict NAT": hole punching will probably not work. Use Option A, or
-  Option B if the host's router has a public IP.
+  Option B with UDP 28100 forwarded by hand (the code shown then ends in :28100).
+  A strict-NAT player can still JOIN a host whose port is open.
+- When everyone uses a VPN (Option A), ignore the join code and any NAT warning on
+  the status line: they describe the normal internet route. Use the VPN IP.
 
 STUN (PUBLIC ADDRESS LOOKUP)
 ----------------------------

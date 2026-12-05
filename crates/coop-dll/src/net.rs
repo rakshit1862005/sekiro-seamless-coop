@@ -1870,13 +1870,15 @@ enum Reach {
     /// forwarding on it cannot help either.
     Punch { code: String, cgnat: bool },
     /// Like `Punch`, but the NAT gives every destination its own port (symmetric NAT):
-    /// hole punching will not work, only a forwarded port or a VPN.
+    /// hole punching will not work, only a forwarded port or a VPN. The STUN port belongs to
+    /// the mapping toward the STUN server, so the code is our public IP with `udp_port`
+    /// (what a hand-made port forward opens).
     Strict { code: String, cgnat: bool },
     /// Neither UPnP nor STUN helped: the old UPnP texts apply.
     Unknown,
 }
 
-fn host_reach(upnp: UpnpView, stun: &NatStatus) -> Reach {
+fn host_reach(upnp: UpnpView, stun: &NatStatus, port: u16) -> Reach {
     let cgnat = match upnp {
         UpnpView::Working => return Reach::Working,
         UpnpView::Mapped(ip, port) if !upnp::is_non_public(ip) => return Reach::Open(format!("{ip}:{port}")),
@@ -1884,7 +1886,9 @@ fn host_reach(upnp: UpnpView, stun: &NatStatus) -> Reach {
         UpnpView::Failed => false,
     };
     match stun {
-        NatStatus::Found { public, mapping_varies: Some(true) } => Reach::Strict { code: public.to_string(), cgnat },
+        NatStatus::Found { public, mapping_varies: Some(true) } => {
+            Reach::Strict { code: SocketAddr::new(public.ip(), port).to_string(), cgnat }
+        }
         NatStatus::Found { public, .. } => Reach::Punch { code: public.to_string(), cgnat },
         NatStatus::Resolving | NatStatus::Querying => Reach::Working,
         NatStatus::Disabled | NatStatus::Failed(_) => Reach::Unknown,
@@ -1905,7 +1909,7 @@ impl Net {
     fn reach(&self) -> Option<Reach> {
         let upnp = self.upnp_view()?;
         let stun = self.nat.as_ref().map_or(NatStatus::Disabled, NatHandle::status);
-        Some(host_reach(upnp, &stun))
+        Some(host_reach(upnp, &stun, self.cfg.udp_port))
     }
 
     /// The code a friend needs: host = our join code, joiner = our own code (for the host's
@@ -1913,8 +1917,9 @@ impl Net {
     fn own_code(&self) -> Option<String> {
         match self.role {
             RoleState::Host => match self.reach()? {
-                Reach::Open(c) | Reach::Punch { code: c, .. } | Reach::Strict { code: c, .. } => Some(c),
-                Reach::Working | Reach::Unknown => None,
+                Reach::Open(c) | Reach::Punch { code: c, .. } | Reach::Strict { code: c, cgnat: false } => Some(c),
+                // Strict NAT on a router without a public IP: no code can work, only a VPN.
+                Reach::Strict { cgnat: true, .. } | Reach::Working | Reach::Unknown => None,
             },
             RoleState::Client => self.nat.as_ref()?.public_addr().map(|a| a.to_string()),
             _ => None,
@@ -1993,13 +1998,18 @@ impl Net {
                     format!("UDP host, join code {code} - {why}: put friends' codes in udp_punch_peers, forward UDP {port}, or use a VPN")
                 });
             }
-            Reach::Strict { code, cgnat } => {
-                let fix = if cgnat {
-                    "use a VPN (Tailscale / ZeroTier / Radmin)".to_owned()
-                } else {
-                    format!("forward UDP {port} in the router, or use a VPN")
-                };
-                return Some(format!("UDP host, join code {code}{punch_tail} - WARNING: strict NAT, friends may not get in: {fix}"));
+            Reach::Strict { code: _, cgnat: true } => {
+                return Some(
+                    "UDP host - WARNING: strict NAT and no public IP on the router (carrier-grade NAT): \
+                     friends cannot reach you directly, use a VPN (Tailscale / ZeroTier / Radmin)"
+                        .into(),
+                );
+            }
+            Reach::Strict { code, cgnat: false } => {
+                return Some(format!(
+                    "UDP host, join code {code} - WARNING: strict NAT: friends get in only if UDP {port} \
+                     is forwarded to this PC in the router, otherwise use a VPN"
+                ));
             }
             Reach::Unknown => {}
         }
@@ -2208,34 +2218,40 @@ mod tests {
     #[test]
     fn host_reach_prefers_an_open_public_upnp_port() {
         let up = UpnpView::Mapped(Ipv4Addr::new(203, 0, 113, 7), 28100);
-        assert_eq!(host_reach(up, &NatStatus::Querying), Reach::Open("203.0.113.7:28100".into()));
-        assert_eq!(host_reach(up, &found("203.0.113.7:28100", Some(true))), Reach::Open("203.0.113.7:28100".into()));
-        assert_eq!(host_reach(up, &NatStatus::Failed("x".into())), Reach::Open("203.0.113.7:28100".into()));
+        assert_eq!(host_reach(up, &NatStatus::Querying, 28100), Reach::Open("203.0.113.7:28100".into()));
+        assert_eq!(host_reach(up, &found("203.0.113.7:28100", Some(true)), 28100), Reach::Open("203.0.113.7:28100".into()));
+        assert_eq!(host_reach(up, &NatStatus::Failed("x".into()), 28100), Reach::Open("203.0.113.7:28100".into()));
     }
 
     #[test]
     fn host_reach_waits_for_upnp_then_stun() {
-        assert_eq!(host_reach(UpnpView::Working, &found("198.51.100.1:5000", None)), Reach::Working);
-        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Resolving), Reach::Working);
-        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Querying), Reach::Working);
+        assert_eq!(host_reach(UpnpView::Working, &found("198.51.100.1:5000", None), 28100), Reach::Working);
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Resolving, 28100), Reach::Working);
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Querying, 28100), Reach::Working);
     }
 
     #[test]
     fn host_reach_uses_stun_without_upnp() {
         assert_eq!(
-            host_reach(UpnpView::Failed, &found("198.51.100.1:28100", Some(false))),
+            host_reach(UpnpView::Failed, &found("198.51.100.1:28100", Some(false)), 28100),
             Reach::Punch { code: "198.51.100.1:28100".into(), cgnat: false }
         );
+        // Cone NAT that does not keep the port: the STUN port is the right one.
         assert_eq!(
-            host_reach(UpnpView::Failed, &found("198.51.100.1:40000", None)),
+            host_reach(UpnpView::Failed, &found("198.51.100.1:40000", None), 28100),
             Reach::Punch { code: "198.51.100.1:40000".into(), cgnat: false }
         );
+        // Strict NAT: the STUN port only leads to the STUN server; a forward opens udp_port.
         assert_eq!(
-            host_reach(UpnpView::Failed, &found("198.51.100.1:40000", Some(true))),
-            Reach::Strict { code: "198.51.100.1:40000".into(), cgnat: false }
+            host_reach(UpnpView::Failed, &found("198.51.100.1:40000", Some(true)), 28100),
+            Reach::Strict { code: "198.51.100.1:28100".into(), cgnat: false }
         );
-        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Failed("x".into())), Reach::Unknown);
-        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Disabled), Reach::Unknown);
+        assert_eq!(
+            host_reach(UpnpView::Failed, &found("198.51.100.1:40000", Some(true)), 28200),
+            Reach::Strict { code: "198.51.100.1:28200".into(), cgnat: false }
+        );
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Failed("x".into()), 28100), Reach::Unknown);
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Disabled, 28100), Reach::Unknown);
     }
 
     #[test]
@@ -2243,15 +2259,15 @@ mod tests {
         // UPnP worked on a router whose WAN address is 100.64/10: the mapping is useless.
         let up = UpnpView::Mapped(Ipv4Addr::new(100, 72, 1, 2), 28100);
         assert_eq!(
-            host_reach(up, &found("198.51.100.1:28100", Some(false))),
+            host_reach(up, &found("198.51.100.1:28100", Some(false)), 28100),
             Reach::Punch { code: "198.51.100.1:28100".into(), cgnat: true }
         );
         assert_eq!(
-            host_reach(up, &found("198.51.100.1:61000", Some(true))),
-            Reach::Strict { code: "198.51.100.1:61000".into(), cgnat: true }
+            host_reach(up, &found("198.51.100.1:61000", Some(true)), 28100),
+            Reach::Strict { code: "198.51.100.1:28100".into(), cgnat: true }
         );
-        assert_eq!(host_reach(up, &NatStatus::Querying), Reach::Working);
-        assert_eq!(host_reach(up, &NatStatus::Disabled), Reach::Unknown);
+        assert_eq!(host_reach(up, &NatStatus::Querying, 28100), Reach::Working);
+        assert_eq!(host_reach(up, &NatStatus::Disabled, 28100), Reach::Unknown);
     }
 
     fn snap(hp: i32, hidden: bool) -> Snapshot {
