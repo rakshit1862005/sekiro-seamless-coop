@@ -1,4 +1,5 @@
-use pelite::pe64::PeView;
+use pelite::pe64::{Pe, PeView};
+use std::path::Path;
 use std::sync::LazyLock;
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows::core::PCSTR;
@@ -40,6 +41,31 @@ impl SekiroGameVersion {
             Self::Ww1600 | Self::Jp1600 => rva_data::RVAS,
         }
     }
+}
+
+/// Inspect the PE as data, without executing it. Packaging can change its length
+/// while leaving the product resources and the compiled function layout intact.
+pub fn verify_executable(path: &Path) -> Result<(), String> {
+    let mapping = pelite::ImageMap::open(path).map_err(|e| format!("could not map the executable: {e}"))?;
+    let image = PeView::from_bytes(&mapping).map_err(|e| format!("unreadable 64-bit PE image: {e}"))?;
+    SekiroGameVersion::detect(&image).map_err(|e| e.to_string())?;
+    let header = image.file_header();
+    if header.Machine != 0x8664 || header.TimeDateStamp != 0x5fa3e066 {
+        return Err(format!("unrecognized Sekiro 1.06 build (machine {:#x}, timestamp {:#x})",
+            header.Machine, header.TimeDateStamp));
+    }
+    // These functions are called by the player, world and reward systems. The
+    // x64 exception table records their entry points independently of file padding.
+    let table = image.exception().map_err(|e| format!("unreadable function table: {e}"))?;
+    for (name, start) in [
+        ("player creation", 0xA49460), ("player initialization", 0x7F86F0),
+        ("character lookup", 0x6C1A10), ("item award", 0x918810),
+    ] {
+        if table.image().binary_search_by_key(&start, |record| record.BeginAddress).is_err() {
+            return Err(format!("Sekiro 1.06 has an unfamiliar function layout ({name})"));
+        }
+    }
+    Ok(())
 }
 
 /// Returns the RVA bundle for the current executable region and version.

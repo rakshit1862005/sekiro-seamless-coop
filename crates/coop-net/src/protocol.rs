@@ -21,7 +21,8 @@ pub const MAGIC: [u8; 4] = *b"SKCO";
 /// cutscene (`Snapshot.cutscene`). A 12 build would read a cutscene as plain hidden.
 /// 14 (2026-10-31): Kuro's Charm (6911) joins the host-owned phase mask, bit 5. A 13 build would
 /// force the bit off on the client or never send it.
-pub const VERSION: u16 = 14;
+/// 15: join snapshots carry the host flag sequence so delayed events cannot undo a checkpoint.
+pub const VERSION: u16 = 15;
 
 /// Session slots (PLAN-MULTIPLAYER §5.3): the host is 0, clients 1..=`MAX_PEERS`. A slot is a
 /// plain `u8` here (the dll wraps it in `peers::PeerId`).
@@ -107,7 +108,7 @@ impl NetAiEntry {
 }
 
 /// Host's shared event flag records, sent once per connection (world.rs).
-/// Layout: magic, status, record count, then `{u32 base flag id, u16 len,
+/// Layout: magic, status, host flag sequence, record count, then `{u32 base flag id, u16 len,
 /// bytes}` per non-zero record.
 pub const FLAG_DUMP_MAGIC: [u8; 4] = *b"FLGD";
 /// The dump holds the host's records.
@@ -117,10 +118,11 @@ pub const FLAG_DUMP_DISABLED: u8 = 1;
 /// The host could not read its flags (not loaded, Remnant bank): do not wait.
 pub const FLAG_DUMP_UNAVAILABLE: u8 = 2;
 
-pub fn encode_flag_dump(status: u8, records: &[(u32, Vec<u8>)]) -> Vec<u8> {
+pub fn encode_flag_dump(status: u8, flag_seq: u32, records: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let mut v = Vec::with_capacity(16 + records.iter().map(|(_, b)| 6 + b.len()).sum::<usize>());
     v.extend_from_slice(&FLAG_DUMP_MAGIC);
     v.push(status);
+    v.extend_from_slice(&flag_seq.to_le_bytes());
     let records = &records[..records.len().min(u16::MAX as usize)];
     v.extend_from_slice(&(records.len() as u16).to_le_bytes());
     for (base, bytes) in records {
@@ -132,12 +134,13 @@ pub fn encode_flag_dump(status: u8, records: &[(u32, Vec<u8>)]) -> Vec<u8> {
     v
 }
 
-pub fn decode_flag_dump(buf: &[u8]) -> Option<(u8, Vec<(u32, Vec<u8>)>)> {
+pub fn decode_flag_dump(buf: &[u8]) -> Option<(u8, u32, Vec<(u32, Vec<u8>)>)> {
     let mut r = Reader { buf, at: 0 };
     if r.take(4)? != FLAG_DUMP_MAGIC {
         return None;
     }
     let status = r.u8()?;
+    let flag_seq = r.u32()?;
     let n = r.u16()? as usize;
     // The count comes from the peer: never reserve more than the bytes left
     // can hold (6 header bytes per record).
@@ -147,7 +150,7 @@ pub fn decode_flag_dump(buf: &[u8]) -> Option<(u8, Vec<(u32, Vec<u8>)>)> {
         let len = r.u16()? as usize;
         out.push((base, r.take(len)?.to_vec()));
     }
-    (r.at == buf.len()).then_some((status, out))
+    (r.at == buf.len()).then_some((status, flag_seq, out))
 }
 
 /// The local player's state, sent many times per second (unreliable).
@@ -170,6 +173,10 @@ pub struct Snapshot {
     /// The sender is in a cutscene (bit 1 of the wire byte). It also sends `hidden`, so the
     /// receivers hide the puppet while the cutscene moves the player.
     pub cutscene: bool,
+    /// This player's current location is a personal death return.
+    pub recovery: bool,
+    /// This player has committed to waiting for the boss encounter.
+    pub spectating: bool,
     /// Replay-style motion (RE-FINDINGS-2 § Ghost animation, part 2): the
     /// movement vector the behavior turns into walk/run (magnitude 0.5 walk,
     /// 1.0 run), and the active behavior sync states `id | seq << 16`.
@@ -440,7 +447,7 @@ pub fn encode_routed(p: &Packet, src: u8, dst: u8) -> Vec<u8> {
             v.extend_from_slice(&s.hp.to_le_bytes());
             v.extend_from_slice(&s.max_hp.to_le_bytes());
             v.extend_from_slice(&s.block.to_le_bytes());
-            v.push(u8::from(s.hidden) | (u8::from(s.cutscene) << 1));
+            v.push(u8::from(s.hidden) | (u8::from(s.cutscene) << 1) | (u8::from(s.recovery) << 2) | (u8::from(s.spectating) << 3));
             for f in s.move_vec {
                 v.extend_from_slice(&f.to_le_bytes());
             }
@@ -605,6 +612,8 @@ pub fn decode_routed(buf: &[u8]) -> Option<(Packet, Option<(u8, u8)>)> {
                 block,
                 hidden: flags & 1 != 0,
                 cutscene: flags & 2 != 0,
+                recovery: flags & 4 != 0,
+                spectating: flags & 8 != 0,
                 move_vec: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
                 dash: r.u8()? != 0,
                 ..Default::default()
@@ -784,6 +793,8 @@ pub(crate) mod tests {
                 block: 1100,
                 hidden: true,
                 cutscene: true,
+                recovery: true,
+                spectating: true,
                 move_vec: [0.5, 0.0, -0.25, 0.0],
                 dash: true,
                 n_states: 2,
@@ -900,9 +911,9 @@ pub(crate) mod tests {
     #[test]
     fn flag_dump_roundtrip_and_rejects_garbage() {
         let recs = vec![(11_100_000u32, vec![0x80; 128]), (9000, vec![1, 2, 3]), (0, vec![])];
-        let bytes = encode_flag_dump(FLAG_DUMP_OK, &recs);
-        assert_eq!(decode_flag_dump(&bytes), Some((FLAG_DUMP_OK, recs)));
-        assert_eq!(decode_flag_dump(&encode_flag_dump(FLAG_DUMP_DISABLED, &[])), Some((FLAG_DUMP_DISABLED, vec![])));
+        let bytes = encode_flag_dump(FLAG_DUMP_OK, 37, &recs);
+        assert_eq!(decode_flag_dump(&bytes), Some((FLAG_DUMP_OK, 37, recs)));
+        assert_eq!(decode_flag_dump(&encode_flag_dump(FLAG_DUMP_DISABLED, 0, &[])), Some((FLAG_DUMP_DISABLED, 0, vec![])));
         for cut in 0..bytes.len() {
             assert_eq!(decode_flag_dump(&bytes[..cut]), None, "cut at {cut}");
         }
@@ -1070,7 +1081,7 @@ pub(crate) mod tests {
         let bytes = encode(&Packet::Snapshot(s));
         // magic 4 + version 2 + kind 1 + route 2 + seq 4 + pos 12 + angle 4 + anim 4 + hp 4 + max_hp 4 + block 4
         assert_eq!(bytes[4 + 2 + 1 + 2 + 4 + 12 + 4 + 4 + 4 + 4 + 4], 0b11);
-        assert_eq!(VERSION, 14);
+        assert_eq!(VERSION, 15);
     }
 
     #[test]

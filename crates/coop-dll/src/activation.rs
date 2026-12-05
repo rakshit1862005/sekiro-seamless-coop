@@ -20,6 +20,36 @@ use crate::game::{module_base, read, read_ptr};
 use crate::log;
 use crate::peers::MAX_PEERS;
 
+/// Read the game's most recent valid behavior target. Echo tests leave enemy sync off.
+pub fn sample_echo_targets(player: crate::game::Chr, echo: crate::game::Chr) {
+    use crate::{game, netai};
+    let (Some(local), Some(remote), Some(a), Some(b)) = (
+        netai::net_id_of(player), netai::net_id_of(echo), player.position(), echo.position()
+    ) else { return };
+    if local == remote { return; }
+    let mut near = 0;
+    let mut sampled = 0;
+    let mut local_targets = 0;
+    let mut remote_targets = Vec::new();
+    for c in crate::nsession::enemy_chrs() {
+        let Some(p) = c.position() else { continue };
+        if !game::sane_pos(p) || game::distance(p, a).min(game::distance(p, b)) > 30.0 || c.hp().unwrap_or(0) <= 0 {
+            continue;
+        }
+        near += 1;
+        let Some(entry) = netai::net_id(c).and_then(netai::entry) else { continue };
+        let Some(record) = netai::read_record(entry.behavior, coop_net::NETAI_BEHAVIOR_LEN) else { continue };
+        if !netai::behavior_sane(&record) || record[netai::BEH_VALID] == 0 { continue; }
+        sampled += 1;
+        if netai::get_i32(&record, netai::BEH_TARGET_MODE) == netai::TARGET_CHR {
+            let target = netai::get_i32(&record, netai::BEH_TARGET) as u16;
+            if target == local { local_targets += 1; }
+            if target == remote { remote_targets.push(c.entity_id()); }
+        }
+    }
+    log::line(&format!("wolf test AI: {near} enemies within 30 m, {sampled} valid behavior records, {local_targets} target Wolf, {} target echo (entities {remote_targets:?})", remote_targets.len()));
+}
+
 const SETTER_RVA: usize = 0x9F6270;
 const SETTER_PROLOGUE: [u8; 7] = [0xF6, 0x81, 0x10, 0x1A, 0x00, 0x00, 0x01];
 const ENEMY_VTABLE_RVA: usize = 0x2A27F28;

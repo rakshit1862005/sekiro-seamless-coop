@@ -504,6 +504,9 @@ fn launch() -> Result<(), String> {
         )
     })?;
     let game_exe = abs_windows_path(&game_rel)?;
+    sekiro::verify_executable(&game_exe).map_err(|why| {
+        format!("Cannot start co-op with {}.\n\nCompatibility check: {why}", game_exe.display())
+    })?;
     let game_dir = game_exe
         .parent()
         .ok_or_else(|| "Game executable has no parent directory.".to_string())?;
@@ -575,6 +578,18 @@ fn main() {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn compatibility_rejects_an_unrelated_windows_program() {
+        assert!(sekiro::verify_executable(&std::env::current_exe().unwrap()).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a local Sekiro 1.06 executable"]
+    fn compatibility_accepts_installed_game() {
+        let path = std::env::var_os("SEKIRO_TEST_EXE").expect("Set SEKIRO_TEST_EXE to the game executable");
+        sekiro::verify_executable(Path::new(&path)).unwrap();
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let ns = SystemTime::now()

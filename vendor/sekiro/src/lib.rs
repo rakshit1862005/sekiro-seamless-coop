@@ -13,3 +13,4 @@ mod stl;
 pub mod util;
 
 pub use stl::*;
+pub use rva::verify_executable;

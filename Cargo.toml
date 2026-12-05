@@ -19,3 +19,4 @@ debug = "line-tables-only"
 # Local fix for sekiro 0.14.0 version detection (see vendor/sekiro/src/rva.rs).
 [patch.crates-io]
 sekiro = { path = "vendor/sekiro" }
+hudhook = { path = "vendor/hudhook" }

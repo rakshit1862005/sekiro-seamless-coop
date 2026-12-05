@@ -322,7 +322,7 @@ impl Cutscene {
             block: f.here,
             latch: read::<u32>(module_base() + DEAD_LATCH_RVA).unwrap_or(0) != 0,
             peers: &peers,
-            connected: !f.peers.is_empty(),
+            connected: !crate::settings::wolf_test() && !f.peers.is_empty(),
         });
         if let Some(id) = out.started {
             log::line(&format!("cutscene: start id {}", id.map_or("?".to_owned(), |i| i.to_string())));

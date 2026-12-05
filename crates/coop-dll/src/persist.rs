@@ -375,6 +375,7 @@ struct State {
     /// Timestamp of the last wipe clear (`tick`, `note_wipe`, `note_wipe_loaded`, `note_wipe_remote`),
     /// so deaths from an earlier attempt cannot combine with Attempt #2's first death.
     wipe_floor: Option<Instant>,
+    last_party_wipe: Option<Instant>,
     /// When a boss was last seen losing a life (its get-up HP is not a record), and the
     /// lives it had at our last sight (this load).
     life_lost_at: HashMap<i32, Instant>,
@@ -416,6 +417,7 @@ impl State {
     fn clear_wipe(&mut self, why: &str, now: Instant) {
         self.clear(why);
         self.wipe_floor = Some(now);
+        self.last_party_wipe = Some(now);
     }
 
     /// Right after a clear: the friend's messages are from before it, and our own world
@@ -467,13 +469,9 @@ pub fn note_wipe(why: &str, peers: &PeerSet) {
     arm_wipe(now, false, &ids);
 }
 
-/// A wipe decided after we already reloaded (puppet.rs `death_sync`): the records go and the
-/// friend's late ones are ignored until every peer reloads + settles, without holding a load.
-pub fn note_wipe_loaded(why: &str, peers: &PeerSet) {
-    let now = Instant::now();
-    with(|s| s.clear_wipe(&format!("wipe after our reload ({why})"), now));
-    let ids: Vec<PeerId> = peers.iter().map(|p| p.id).collect();
-    arm_wipe(now, true, &ids);
+/// During a personal reload, restore the shared world unless a party wipe was confirmed.
+pub fn wipe_since(death: Instant) -> bool {
+    with(|s| s.last_party_wipe.is_some_and(|t| t >= death)).unwrap_or(false)
 }
 
 /// A wipe broadcast received from a peer (`EV_WIPE(0, _)`): clears persisted boss state on the
@@ -634,7 +632,6 @@ pub fn tick(c: Ctx) {
     let st = g.get_or_insert_with(State::default);
     let now = Instant::now();
     let mut notify_wipe_reload = false;
-    let mut trigger_wipe_respawn = false;
 
     let mut reloaded_now = false;
     // A load: chr pointers and the per-load bookkeeping start over.
@@ -667,7 +664,7 @@ pub fn tick(c: Ctx) {
         st.rest_seen = rest;
         st.clear("rest");
     }
-    // A wipe: every player (us and each connected peer) dead within 90 s OR confirmed dead /
+    // A wipe requires every connected player to be simultaneously confirmed dead or
     // spectating together regardless of fight duration. Only COMMITTED deaths or confirmed
     // spectating (`EV_DOWN(1)` / `bossrules::spectating()`) count — NEVER raw `hp <= 0` during
     // a Resurrect choice.
@@ -705,7 +702,7 @@ pub fn tick(c: Ctx) {
         .peers
         .iter()
         .map(|p| {
-            let down = p.id.slot() < 32 && (c.down_slots >> p.id.slot()) & 1 != 0;
+            let down = (c.down_slots >> p.id.slot()) & 1 != 0 || p.snapshot.is_some_and(|s| s.spectating);
             let snap_alive = p.snapshot.is_some_and(|s| !s.hidden && s.hp > 0);
             peer_currently_dead(down, st.peer_dead_at.get(&p.id).copied(), p.loaded_at, snap_alive)
         })
@@ -714,24 +711,16 @@ pub fn tick(c: Ctx) {
         st.wipe_latched = false;
     }
     let wipe_by_window = wipe_deaths(st.our_dead_at, &peer_deaths, st.wipe_cleared.as_deref());
-    let wipe_by_down = !st.wipe_latched && wipe_participants_dead(our_dead_now, &peers_dead_now);
-    if wipe_by_window.is_some() || wipe_by_down {
-        if let Some(set) = wipe_by_window {
-            st.wipe_cleared = Some(set);
-        }
-        st.wipe_latched = true;
+    if wipe_participants_dead(our_dead_now, &peers_dead_now) && (!st.wipe_latched || wipe_by_window.is_some()) {
         let peer_ids: Vec<PeerId> = c.peers.iter().map(|p| p.id).collect();
         arm_wipe(now, false, &peer_ids);
         st.clear_wipe(
             if peer_deaths.len() > 1 { "wipe (every player died)" } else { "wipe (both players died)" },
             now,
         );
-        // Dead now: the bosses here are still the damaged ones until our reload.
-        if player_dead {
-            st.hold_load = true;
-        } else {
-            trigger_wipe_respawn = true;
-        }
+        st.wipe_latched = true;
+        st.wipe_cleared = wipe_by_window;
+        st.hold_load = true;
         c.net.send_event(crate::world::EV_WIPE, 0, 0);
     }
     if st.our_dead_at.is_some_and(|x| now.duration_since(x) > WIPE_WINDOW) {
@@ -840,8 +829,6 @@ pub fn tick(c: Ctx) {
     drop(g);
     if notify_wipe_reload {
         crate::restsync::note_wipe_reload();
-    } else if trigger_wipe_respawn {
-        crate::world::respawn_all_wipe("local wipe");
     }
 }
 
@@ -1194,6 +1181,16 @@ mod tests {
             s.bosses.clear();
             s.dead.clear();
         });
+    }
+
+    #[test]
+    fn deaths_79_seconds_apart_require_both_players_to_still_be_down() {
+        let first = Instant::now();
+        let second = first + Duration::from_secs(79);
+        assert!(is_wipe(Some(second), &[Some(first)])); // both timestamps fit the old window
+        let recovered = peer_currently_dead(false, Some(first), Some(first + Duration::from_secs(8)), true);
+        assert!(!wipe_participants_dead(our_currently_dead(true, 1, false), &[recovered]));
+        assert!(wipe_participants_dead(our_currently_dead(true, 1, false), &[peer_currently_dead(true, Some(first), None, false)]));
     }
 
     #[test]

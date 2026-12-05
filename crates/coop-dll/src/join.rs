@@ -90,8 +90,8 @@ fn follow_boss_warp(boss_warp: bool, done: bool, apart_for: Option<Duration>, ho
 /// connection had finished its join (so we were already with the host).
 /// `same_session`: no item / title screen changed the session in between (net.rs
 /// `session_gen`), so it really was a link drop and not a leave + rejoin.
-fn is_reconnect_resume(had_epoch: bool, prev_done: bool, same_session: bool, gap: Option<Duration>) -> bool {
-    had_epoch && prev_done && same_session && gap.is_some_and(|g| g < RECONNECT_RESUME)
+fn is_reconnect_resume(had_epoch: bool, prev_done: bool, same_session: bool, gap: Option<Duration>, recovery: bool) -> bool {
+    had_epoch && prev_done && same_session && (recovery || gap.is_some_and(|g| g < RECONNECT_RESUME))
 }
 
 /// Block that owns `idol`, matched by Sekiro map prefix (`idol / 1000`) against `IDOL_BY_BLOCK`.
@@ -142,8 +142,9 @@ pub struct Join {
     /// The friend jumped far away with a loading screen; follow once
     /// FOLLOW_CONFIRM has passed and they are still far.
     follow_pending: Option<Instant>,
+    /// Waiting for the warp gate after an automatic follow decision.
+    following: bool,
     /// Epoch whose "waiting for the host's world state" was logged.
-    hold_logged: u64,
     /// Idol to rest at, taken by the caller (world.rs silent_rest).
     rest_request: Option<i32>,
     /// When this connection started: no following during the join (live
@@ -167,11 +168,22 @@ impl Join {
     /// Menu: go to the friend now (idol warp of their block + teleport), no join rest.
     pub fn go_to_friend(&mut self) {
         self.rest_on_arrival = false;
+        self.following = false;
         self.teleport_on_arrival = true;
         self.follow_pending = None;
         self.state = State::Idle;
         self.warp_wait.reset();
         log::line("join: going to the friend (menu)");
+    }
+
+    fn cancel_automatic_follow(&mut self) {
+        self.follow_pending = None;
+        self.other_block_since = None;
+        if self.following && matches!(self.state, State::Idle) {
+            self.state = State::Done;
+            self.following = false;
+            self.warp_wait.reset();
+        }
     }
 
     pub fn take_rest_request(&mut self) -> Option<i32> {
@@ -195,10 +207,6 @@ impl Join {
     /// `in_world_for`: time since our player appeared after the last load.
     /// Returns true on the frame we called Warp (a load is about to start:
     /// the caller must let go of every character pointer now).
-    /// `hold`: do not start a join/follow warp yet (the host's world state
-    /// is still on its way, world.rs `join_hold`; it has its own timeout).
-    /// `boss_warp`: a boss fell while we were dead and the friend had a loading screen since.
-    #[allow(clippy::too_many_arguments)]
     pub fn on_frame(
         &mut self,
         player: Chr,
@@ -207,7 +215,6 @@ impl Join {
         join_on_connect: bool,
         friend_loaded: bool,
         in_world_for: Duration,
-        hold: bool,
         boss_warp: bool,
     ) -> bool {
         // A hidden snapshot (the friend's loading screen, net.rs) carries hp 0: not a death,
@@ -215,7 +222,7 @@ impl Join {
         if host.hp <= 0 && !host.hidden {
             self.host_dead_at = Some(Instant::now());
         }
-        let host_recently_died = self.host_dead_at.is_some_and(|t| t.elapsed().as_secs() < 30);
+        let host_recently_died = host.recovery || self.host_dead_at.is_some_and(|t| t.elapsed().as_secs() < 30);
         if epoch != self.epoch {
             let gap = self.last_frame_at.map(|t| t.elapsed());
             let resume = join_on_connect
@@ -224,7 +231,9 @@ impl Join {
                     matches!(self.state, State::Done),
                     self.last_frame_gen == crate::net::session_gen(),
                     gap,
+                    host.recovery,
                 );
+            self.following = false;
             self.epoch = epoch;
             self.connected_at = Some(Instant::now());
             self.rest_on_arrival = join_on_connect && !resume;
@@ -242,6 +251,9 @@ impl Join {
         self.last_frame_gen = crate::net::session_gen();
         let here = game::current_block();
 
+        if host.recovery {
+            self.cancel_automatic_follow();
+        }
         // Issue #2 (2026-10-31): we were dead when the Divine Dragon fell, our held death reload
         // put us at the Fountainhead idol, and the game warped the living killer to Ashina
         // Castle. Its warp is followed once, auto_follow or not.
@@ -258,6 +270,7 @@ impl Join {
             ));
             BOSS_FELL_DEAD_MS.store(0, Ordering::Relaxed);
             self.follow_pending = None;
+            self.following = true;
             self.state = State::Idle;
         }
 
@@ -271,7 +284,7 @@ impl Join {
         // both players onto their idols, each read the other's jump as a warp, both
         // followed to the block's default idol, and the host crashed mid-menu. Like
         // Elden Ring Seamless, travel is free; the menu has "go to friend".
-        if matches!(self.state, State::Done) && settled && crate::tuning::auto_follow() {
+        if matches!(self.state, State::Done) && settled && !host.recovery && crate::tuning::auto_follow() {
             let jumped = self.last_host_pos.is_some_and(|p| game::distance(p, host.pos) > HOST_JUMP_M);
             let far = player.position().is_none_or(|p| game::distance(p, host.pos) > FAR_FROM_HOST_M);
             if here != Some(host.block) {
@@ -281,6 +294,7 @@ impl Join {
                 // fall-respawn (no loading, no death) must not drag the other player.
                 if since.elapsed().as_secs_f32() > OTHER_BLOCK_GRACE_SECS && !host_recently_died && friend_loaded {
                     log::line("join: host is in another area, following");
+                    self.following = true;
                     self.state = State::Idle;
                 }
             } else {
@@ -294,6 +308,7 @@ impl Join {
                     } else if t.elapsed() >= FOLLOW_CONFIRM {
                         log::line("join: host warped, following");
                         self.follow_pending = None;
+                        self.following = true;
                         self.state = State::Idle;
                     }
                 } else if jumped && far && host_recently_died {
@@ -314,12 +329,6 @@ impl Join {
 
         match self.state {
             State::Done => {}
-            State::Idle if hold => {
-                if self.hold_logged != epoch {
-                    self.hold_logged = epoch;
-                    log::line("join: waiting for the host's world state before warping");
-                }
-            }
             State::Idle => {
                 // Join and idol-follow go through a loading screen even inside
                 // the same area (tuning, default on): the reload rebuilds the
@@ -444,18 +453,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn death_return_cancels_queued_travel_for_the_survivor() {
+        let mut survivor = Join {
+            state: State::Idle, following: true, follow_pending: Some(Instant::now()),
+            other_block_since: Some(Instant::now()), ..Default::default()
+        };
+        survivor.cancel_automatic_follow();
+        assert!(matches!(survivor.state, State::Done));
+        assert!(survivor.follow_pending.is_none() && survivor.other_block_since.is_none());
+        let mut manual = Join { teleport_on_arrival: true, ..Default::default() };
+        manual.cancel_automatic_follow();
+        assert!(matches!(manual.state, State::Idle) && manual.teleport_on_arrival);
+    }
+
+    #[test]
     fn short_reconnect_resumes() {
-        assert!(is_reconnect_resume(true, true, true, Some(Duration::from_secs(25))));
+        assert!(is_reconnect_resume(true, true, true, Some(Duration::from_secs(25)), false));
+        assert!(is_reconnect_resume(true, true, true, Some(Duration::from_secs(180)), true));
+        assert!(!is_reconnect_resume(false, true, true, None, true));
+        assert!(!is_reconnect_resume(true, true, false, Some(Duration::from_secs(180)), true));
     }
 
     #[test]
     fn long_gap_or_first_join_or_unfinished_join_warps() {
-        assert!(!is_reconnect_resume(true, true, true, Some(Duration::from_secs(121))));
-        assert!(!is_reconnect_resume(false, true, true, None));
-        assert!(!is_reconnect_resume(true, false, true, Some(Duration::from_secs(5))));
-        assert!(!is_reconnect_resume(true, true, true, None));
+        assert!(!is_reconnect_resume(true, true, true, Some(Duration::from_secs(121)), false));
+        assert!(!is_reconnect_resume(false, true, true, None, false));
+        assert!(!is_reconnect_resume(true, false, true, Some(Duration::from_secs(5)), false));
+        assert!(!is_reconnect_resume(true, true, true, None, false));
         // Live 2026-10-24: Severed Thread, then Kindred Charm 36 s later = a new join.
-        assert!(!is_reconnect_resume(true, true, false, Some(Duration::from_secs(36))));
+        assert!(!is_reconnect_resume(true, true, false, Some(Duration::from_secs(36)), false));
     }
 
     #[test]

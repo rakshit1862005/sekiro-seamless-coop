@@ -90,6 +90,9 @@ version = "0.0.1"
 [[package]]
 name = "coop-launcher"
 version = "0.0.1"
+dependencies = [
+ "sekiro",
+]
 
 [[package]]
 name = "coop-net"
@@ -202,8 +205,6 @@ checksum = "fc148d4ddd3930c52f9e5ae79b89805c6f07e9ff417e7b083e0348cea60a5aba"
 [[package]]
 name = "hudhook"
 version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d7f3def5b8fafd0bd3acf6a63fdbe5c637963ce1d207192ef3c47bd4f28b394"
 dependencies = [
  "bitflags 2.13.2",
  "cc",

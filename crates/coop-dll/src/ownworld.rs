@@ -1051,11 +1051,11 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 /// world.rs `apply_dump`, before our shared records are zeroed (client, game thread).
-pub fn before_join_snapshot(fm: usize) {
+pub fn before_join_snapshot(fm: usize, original: &[(u32, Vec<u8>)]) -> bool {
     with_state(|st| {
         let Some(slot) = save_slot() else {
             log::line("own world: save slot unknown, our own world is NOT backed up for this session");
-            return;
+            return false;
         };
         let sen = sen_total();
         if st.active.as_ref().is_some_and(|a| a.slot != slot) {
@@ -1082,6 +1082,7 @@ pub fn before_join_snapshot(fm: usize) {
             // snapshot replaces the world they are compared in.
             let (units, _) = fold_quests(fm, a);
             a.snapshots += 1;
+            if !write_file(a) { return false; }
             log::line(&format!(
                 "own world: join snapshot #{} over the backup of {} (slot {slot}), {added} progress flags folded in ({} in total), {units} quest units taken ({} quest flags in total)",
                 a.snapshots,
@@ -1090,12 +1091,14 @@ pub fn before_join_snapshot(fm: usize) {
                 a.quest_taken.len()
             ));
         } else {
-            let all = world::read_shared_records(fm);
             // Restore safety: where each record resolves now (checked again before writing it
             // back). Every paged-in record, the all-zero ones too: the restore rewrites only
             // records whose own state was seen here (`final_records`, issue #2).
-            let tuples: BTreeMap<u32, Tuple> = all.iter().filter_map(|(b, _)| world::record_tuple(fm, *b).map(|t| (*b, t))).collect();
-            let backup = non_zero(all);
+            let tuples: BTreeMap<u32, Tuple> = original.iter().filter_map(|(b, _)| world::record_tuple(fm, *b).map(|t| (*b, t))).collect();
+            if original.is_empty() || tuples.len() != original.len() {
+                return false;
+            }
+            let backup: Vec<_> = original.iter().filter(|(_, bytes)| bytes.iter().any(|&b| b != 0)).cloned().collect();
             log::line(&format!(
                 "own world: backed up our own world before the join snapshot: {} non-zero shared records ({} B), save slot {slot}, sen total {sen:?}",
                 backup.len(),
@@ -1120,7 +1123,7 @@ pub fn before_join_snapshot(fm: usize) {
                 ..Default::default()
             };
             // On disk before anything is zeroed (the baseline follows right after the copy).
-            write_file(&s);
+            if !write_file(&s) { return false; }
             st.active = Some(s);
             st.idols_opened.clear();
         }
@@ -1129,7 +1132,8 @@ pub fn before_join_snapshot(fm: usize) {
         // Flag writes before the snapshot are not session progress.
         st.ring = Some(hook::flag_ring_count());
         st.recent.clear();
-    });
+        true
+    }).unwrap_or(false)
 }
 
 /// world.rs `apply_dump`, after the host's records were copied in: the new baseline.

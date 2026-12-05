@@ -570,36 +570,10 @@ impl WarpWait {
     }
 }
 
-/// Size of the supported `sekiro.exe` (Steam 1.06 = 1.6.0.0, build 5794815): 68,005,144 bytes
-/// [VAR: WEB-PRIOR-ART.md, and the local Steam install measured 2026-10-24].
-pub const SUPPORTED_EXE_SIZE: u64 = 68_005_144;
-
-/// Verdict on the exe file size (`None` = could not read it: not blocking, the old
-/// fromsoftware-rs panic guard in `init` still catches a foreign exe).
-pub fn exe_size_verdict(size: Option<u64>) -> Result<(), String> {
-    match size {
-        Some(SUPPORTED_EXE_SIZE) | None => Ok(()),
-        Some(n) => Err(format!("sekiro.exe is {n} bytes, the supported 1.06 is {SUPPORTED_EXE_SIZE}")),
-    }
-}
-
-/// Is the running exe the supported Sekiro 1.06? Checked before ANY hook or memory patch.
+/// Check the running program before installing game integration.
 pub fn check_exe() -> Result<(), String> {
-    let size = std::env::current_exe().ok().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
-    exe_size_verdict(size)
-}
-
-#[cfg(test)]
-mod exe_tests {
-    use super::*;
-
-    #[test]
-    fn only_the_1_06_size_passes() {
-        assert!(exe_size_verdict(Some(SUPPORTED_EXE_SIZE)).is_ok());
-        assert!(exe_size_verdict(None).is_ok());
-        let e = exe_size_verdict(Some(67_000_000)).unwrap_err();
-        assert!(e.contains("67000000") && e.contains("68005144"));
-    }
+    let path = std::env::current_exe().map_err(|e| format!("could not locate the running game: {e}"))?;
+    sekiro::verify_executable(&path)
 }
 
 #[cfg(test)]

@@ -27,6 +27,8 @@ mod fps;
 mod ultrawide;
 mod game;
 mod ghost;
+mod wolf_appearance;
+mod wolf_pack;
 mod gpuguard;
 mod hkbsync;
 mod hook;
@@ -128,21 +130,12 @@ pub unsafe extern "C" fn DllMain(hmodule: usize, reason: u32, reserved: usize) -
         log::session_header();
         log::line(&platform::log_line());
         log::line("coop: dll attached, waiting for game task system");
-        crash::install();
-        // No hook or patch of any kind (icons included) on an unsupported exe.
         if let Err(why) = game::check_exe() {
-            log::line(&format!("coop: UNSUPPORTED GAME VERSION ({why}): the mod does nothing this run (needs Steam Sekiro 1.06, unmodified)"));
-            let _ = panic::catch_unwind(move || {
-                // Only the overlay (a DX11 Present hook, no game memory is written) to say why.
-                ui::publish(ui::Status {
-                    net: "off".to_owned(),
-                    notice: Some("Wrong Sekiro version: co-op needs Steam Sekiro 1.06 (unmodified sekiro.exe). The mod is off.".to_owned()),
-                    ..Default::default()
-                });
-                ui::install(hmodule);
-            });
+            log::line(&format!("coop: game compatibility check failed: {why}"));
             return;
         }
+        log::line("coop: Sekiro 1.06 executable compatibility check passed");
+        crash::install();
         // Redirect Sekiro save files (S0000.sl2 -> S0000.coop.sl2) before any save I/O.
         let _ = panic::catch_unwind(savefile::install);
         // The menu textures load at boot, before the task system: hook their creation now.
@@ -223,6 +216,7 @@ fn init(hmodule: usize) {
     speffect::install_hook();
     // v8.60: the owner's type-5 HP does not kill a Puppeteer puppet here (puppetguard.rs).
     puppetguard::install();
+    if settings::wolf_test() { wolf_pack::install(); }
     fps::install();
     // Ultrawide (21:9 / 32:9): clamp, fov and added resolutions (ultrawide.rs).
     let _ = panic::catch_unwind(ultrawide::install);

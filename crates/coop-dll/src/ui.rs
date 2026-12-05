@@ -9,7 +9,6 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hudhook::hooks::dx11::ImguiDx11Hooks;
 use hudhook::imgui::{Condition, Context, FontConfig, FontSource, Io, Key, Ui};
 use hudhook::windows::Win32::Foundation::HINSTANCE;
 use hudhook::{Hudhook, ImguiRenderLoop, MessageFilter, RenderContext};
@@ -229,7 +228,7 @@ fn post(f: impl FnOnce(&mut Commands)) {
 /// 1.3.6-beta: Verified boss/miniboss/Great Serpent/Raven deathblow & single-player lockout
 /// hardening (client stealth/event claims on untouched minibosses & c5010, Type-5 deathblow
 /// guard, long-throw lock extension up to 12 s) and player-to-player consumable/upgrade item drop & pickup.
-pub const MOD_VERSION: &str = "1.3.6-beta";
+pub const MOD_VERSION: &str = "1.3.6-wolf-preview.9";
 
 const YELLOW: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
 /// Nameplate: full opacity up to this distance, then slowly lighter.
@@ -1420,7 +1419,7 @@ impl Overlay {
             let y = y0 + i as f32 * row_h;
             let mut by = y;
             if show_name {
-                dl.add_text([x, y], [1.0, 1.0, 1.0, 0.95], &m.name);
+                dl.add_text([x, y], crate::wolf_appearance::hud_color(m.id, 0.95), &m.name);
                 if let Some(t) = state_tag(m.state) {
                     let nw = ui.calc_text_size(&m.name)[0];
                     dl.add_text([x + nw + 6.0 * k, y], [0.6, 0.6, 0.6, 0.9], t);
@@ -1541,7 +1540,7 @@ impl Overlay {
         };
         let dl = ui.get_foreground_draw_list();
         let bg_col = [0.0, 0.0, 0.0, 0.6 * alpha];
-        let name_col = [1.0, 0.92, 0.45, alpha];
+        let name_col = crate::wolf_appearance::hud_color(tag.id, alpha);
         let ping_col = [0.8, 0.8, 0.8, 0.8 * alpha];
         let ping = match tag.ping_ms {
             Some(ms) => format!("ping {ms} ms"),
@@ -1680,8 +1679,14 @@ impl ImguiRenderLoop for Overlay {
 
 /// Installs the DX11 overlay. Call once from a background thread.
 pub fn install(hmodule: usize) {
-    let result = Hudhook::builder()
-        .with::<ImguiDx11Hooks>(Overlay::default())
+    let builder = match Hudhook::builder().try_with_dx11(Overlay::default()) {
+        Ok(builder) => builder,
+        Err(e) => {
+            log::line(&format!("ui: DX11 overlay unavailable ({e:?}), continuing co-op startup"));
+            return;
+        }
+    };
+    let result = builder
         .with_hmodule(HINSTANCE(hmodule as *mut _))
         .build()
         .apply();
@@ -1723,12 +1728,12 @@ fn draw_edge_marker(ui: &Ui, tag: &FriendTag, v: [f32; 2], dist: f32, w: f32, h:
         .filled(true)
         .rounding(4.0)
         .build();
-    dl.add_text([px - tw * 0.5, py - lh * 0.5], [1.0, 0.92, 0.45, 1.0], &text);
+    dl.add_text([px - tw * 0.5, py - lh * 0.5], crate::wolf_appearance::hud_color(tag.id, 1.0), &text);
     // Triangle just outside the plate, pointing towards the friend.
     let tip = [px + dir[0] * (margin - 12.0), py + dir[1] * (margin - 12.0)];
     let base = [px + dir[0] * (margin - 30.0), py + dir[1] * (margin - 30.0)];
     let side = [-dir[1] * 9.0, dir[0] * 9.0];
-    dl.add_triangle(tip, [base[0] + side[0], base[1] + side[1]], [base[0] - side[0], base[1] - side[1]], [1.0, 0.92, 0.45, 0.9])
+    dl.add_triangle(tip, [base[0] + side[0], base[1] + side[1]], [base[0] - side[0], base[1] - side[1]], crate::wolf_appearance::hud_color(tag.id, 0.9))
         .filled(true)
         .build();
     Some([px - tw * 0.5 - pad, py - lh * 0.5 - pad, px + tw * 0.5 + pad, py + lh * 0.5 + pad])
@@ -1883,6 +1888,12 @@ fn edge_stack(p: [f32; 2], half: [f32; 2], vertical: bool, placed: &[[f32; 4]]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_startup_window_allows_overlay_retry() {
+        use hudhook::windows::Win32::Foundation::HWND;
+        assert!(hudhook::util::try_win_size(HWND::default()).is_err());
+    }
 
     #[test]
     fn world_hud_hides_behind_menus_cutscenes_warps_and_loads() {

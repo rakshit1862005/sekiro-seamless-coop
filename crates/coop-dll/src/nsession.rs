@@ -3172,16 +3172,22 @@ pub(crate) mod ownfill {
         others.iter().any(|&(s, _)| s == 0)
     }
 
+    // When the host cannot drive the boss, all guests use the same slot order.
+    // Crossing another guest's position inside the arena does not change owners.
+    fn first_eligible_guest(me: u8, others: &[(u8, Option<f32>)], radius: f32) -> bool {
+        !others.iter().any(|&(slot, d)| slot != 0 && slot < me && d.is_some_and(|m| m <= radius))
+    }
+
     pub fn wanted_boss(me: u8, d_me: f32, others: &[(u8, Option<f32>)]) -> bool {
-        if me == 0 || !host_listed(others) { d_me <= BOSS_HOST_M } else { d_me <= NEAR_M && host_far(others, BOSS_HOST_M) }
+        if me == 0 { return d_me <= BOSS_HOST_M; }
+        let radius = if host_listed(others) { NEAR_M } else { BOSS_HOST_M };
+        d_me <= radius && host_far(others, BOSS_HOST_M) && first_eligible_guest(me, others, radius)
     }
 
     pub fn keep_boss(me: u8, d_me: f32, others: &[(u8, Option<f32>)]) -> bool {
-        if me == 0 || !host_listed(others) {
-            d_me <= BOSS_HOST_M + 20.0
-        } else {
-            d_me <= FAR_M && host_far(others, BOSS_HOST_BACK_M)
-        }
+        if me == 0 { return d_me <= BOSS_HOST_M + 20.0; }
+        let (keep, take) = if host_listed(others) { (FAR_M, NEAR_M) } else { (BOSS_HOST_M + 20.0, BOSS_HOST_M) };
+        d_me <= keep && host_far(others, BOSS_HOST_BACK_M) && first_eligible_guest(me, others, take)
     }
 
     /// The players a boss's owner rule weighs: one waiting dead in the fight (`EV_DOWN`,
@@ -7406,6 +7412,22 @@ mod tests {
         let three = [(0u8, Some(50.0f32)), (2, Some(10.0))];
         assert_eq!(boss_rivals(&three, 0b100), vec![(0, Some(50.0))]);
         assert_eq!(boss_rivals(&three, 0b001), vec![(2, Some(10.0))]);
+    }
+
+    #[test]
+    fn one_guest_at_a_time_drives_the_boss_after_the_host_falls() {
+        use super::ownfill::{boss_rivals, keep_boss, wanted_boss};
+        let distances = [(0, Some(10.0)), (1, Some(84.0)), (2, Some(6.0)), (3, Some(20.0))];
+        for (down, expected) in [(0, 0), (1, 1), (3, 2), (7, 3)] {
+            let living = boss_rivals(&distances, down);
+            let owners: Vec<_> = living.iter().filter_map(|&(slot, distance)| {
+                let others: Vec<_> = living.iter().copied().filter(|(s, _)| *s != slot).collect();
+                let wants = wanted_boss(slot, distance.unwrap(), &others);
+                assert_eq!(wants, keep_boss(slot, distance.unwrap(), &others));
+                wants.then_some(slot)
+            }).collect();
+            assert_eq!(owners, [expected]);
+        }
     }
 
     #[test]

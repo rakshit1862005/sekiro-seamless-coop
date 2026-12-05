@@ -1,11 +1,49 @@
-COOP SEKIRO 1.3.6-beta - quick guide
+COOP SEKIRO 1.3.6-wolf-preview.9 - quick guide
 ===============================
-By xCløuD (forked from Sekiro Together by Tihvert)
+Based on CooP Sekiro by xCløuD and Sekiro Together by Tihvert
 
 Back up your saves before playing.
 
+SOLO WOLF TESTS (WINDOWS)
+1. Extract the launcher, both test shortcuts and the CoopSekiro folder beside
+   sekiro.exe. Quit to the desktop before switching between modes.
+2. Open Test Wolf Pack.cmd for three companions, or Test Second Wolf.cmd
+   for one. Load your co-op save. Both shortcuts work on one PC, including
+   in the tutorial, and use the normal co-op save file.
+3. Find some level ground and give the pack about 16 seconds after loading.
+   The turquoise Wolf spawns first, then coral, then violet. Walk forward,
+   turn and swing your sword. They echo you about 1, 1.25 and 1.5 seconds
+   later. The pack stands slightly apart, so use an open spot to see all three.
+4. Adjust wolf_rim_strength under [DISPLAY] in sekiro_coop_settings.ini
+   to change the glow. The default is 18 on a scale of 0 to 100.
+   Colors follow each player's roster slot for the session.
+5. If a Wolf stays invisible or frozen, press F11 and keep
+   %LOCALAPPDATA%\sekiro-coop\log.txt.
+6. Exit and open coop_sekiro_launcher.exe for a normal co-op session.
+If you die first in a solo test, the pack pauses. Sekiro offers resurrection
+when available or handles the usual reload. Living echoes never hold the
+death screen open. An in-place resurrection preserves each Wolf's health.
+For the combat test, line up a Wolf with a guard and swing from outside your
+own sword range. The delayed Wolf can connect on its own. Watch each party
+health bar when the guard retaliates. The pack regroups at full health after
+an idol rest, reload, area change or the story transfer after tutorial Genichiro.
+The log records the attacker, victim and HP before and after contact.
+In an in-engine cutscene, each Wolf gets a spot beside or behind the lead.
+Framing and actor visibility vary per scene. Press F4 in the world for an
+eight-second rehearsal. Recorded cinematics have no in-world actors to stage.
+
+BOSS FIGHTS WITH OTHER PLAYERS
+Use the normal launcher on each PC. If Sekiro offers Resurrect, you can use it.
+After a final death in a boss fight, spectate a living teammate. You return
+when that boss falls or everyone still connected has committed to death.
+A teammate choosing Resurrect, resting or entering another area keeps the wait
+open. A personal death return leaves survivors where they are, including
+when automatic travel following is enabled. Tutorial Genichiro advances the
+story on defeat. The solo Wolf Pack uses Sekiro's single-player death rules.
+
 YOU NEED
-- Sekiro on Steam, version 1.06 (normal, unmodded)
+- Sekiro PC version 1.06 (Windows product version 1.6.0.0), with the supported
+  game function layout. The launcher checks the executable before starting it.
 - Windows (or Linux / Steam Deck with Proton; see LINUX / STEAM DECK below)
 - No mod loader (me3) needed!
 
@@ -38,6 +76,13 @@ PLAYING (STEAM INVITES - DEFAULT)
    and connect automatically — nobody outside your invited friends can find or
    join your lobby. Status is in the top left corner.
 5. Settings: `CoopSekiro\sekiro_coop_settings.ini` or Options > CooP Sekiro Settings in game.
+
+JOINING A CAMPAIGN
+   Everyone needs preview 9 for this release. Older protocols are refused.
+   With world_on_join enabled, wait for the host's world before the join warp.
+   If the host is still loading, the guest waits. If the join is cancelled,
+   finish loading on both PCs and use Kindred Charm again. For a backup error,
+   check the guest's save-folder permissions and disk space before retrying.
 
 DROPPING & PICKING UP ITEMS
 - As soon as your world is open (Kindred Bell active — even before a companion joins)

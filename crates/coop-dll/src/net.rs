@@ -510,6 +510,8 @@ struct EchoPeer {
     session: Session,
     line: VecDeque<(Instant, Echo)>,
     delay: Duration,
+    /// World X/Z spacing used by the solo group test so idle Wolves stay visible.
+    offset: [f32; 2],
     name: String,
     /// The last refusal logged (a full world refuses every Hello).
     said: Option<RejectReason>,
@@ -518,7 +520,8 @@ struct EchoPeer {
 impl EchoPeer {
     /// Echo number `n` (its delay grows with it).
     fn new(session: Session, name: String, n: usize) -> Self {
-        Self { session, line: VecDeque::new(), delay: LOOPBACK_DELAY + ECHO_DELAY_STEP * n as u32, name, said: None }
+        Self { session, line: VecDeque::new(), delay: LOOPBACK_DELAY + ECHO_DELAY_STEP * n as u32,
+            offset: [0.0; 2], name, said: None }
     }
 
     /// Echo number `n` on queue `j` of `hub`, as a client of the session at `hub_host()`.
@@ -546,7 +549,13 @@ impl EchoPeer {
         for e in self.session.poll(now) {
             match e {
                 // Only ours (the host's): the other echoes' streams come relayed too.
-                Event::Snapshot { from: 0, snap } => self.line.push_back((now + self.delay, Echo::Snap(snap))),
+                Event::Snapshot { from: 0, mut snap } => {
+                    if !snap.hidden {
+                        snap.pos[0] += self.offset[0];
+                        snap.pos[2] += self.offset[1];
+                    }
+                    self.line.push_back((now + self.delay, Echo::Snap(snap)));
+                }
                 Event::PlayerRaw { from: 0, ptype, data } if self.line.len() < 4096 => {
                     self.line.push_back((now + self.delay, Echo::Raw(ptype, data)))
                 }
@@ -786,12 +795,35 @@ impl PeerState {
     }
 }
 
+/// A death reload belongs only to its player. Repeat that fact in every snapshot
+/// at the destination so a long load or a missed death packet cannot invite followers.
+#[derive(Default)]
+struct RecoveryTravel {
+    last_actor: Option<Chr>,
+    down: bool,
+    arrival: bool,
+}
+
+impl RecoveryTravel {
+    fn update(&mut self, actor: Option<Chr>, hp: Option<i32>, spectating: bool) -> bool {
+        if self.last_actor.is_some() && self.last_actor != actor {
+            self.arrival = self.down;
+        }
+        self.last_actor = actor;
+        if let Some(hp) = hp.filter(|_| actor.is_some()) {
+            self.down = hp <= 0 || spectating;
+        }
+        self.down || self.arrival
+    }
+}
+
 pub struct Net {
     session: Session,
     /// Debug loopback / `loopback_peers`: the in-process echo peers (polled while we host).
     echoes: Vec<EchoPeer>,
     /// `loopback_peers`: the queues our session's transport shares with the echo peers.
     hub: Option<Hub>,
+    recovery: RecoveryTravel,
     last_send: Instant,
     /// Remote peers by `PeerId::index()` (connected or kept from an earlier link).
     slots: [Option<PeerState>; MAX_PLAYERS],
@@ -831,6 +863,7 @@ pub struct Net {
     posture_inbox: Vec<(PeerId, coop_net::PostureState)>,
     /// Reliable game events (rest, flags, boss) received this frame.
     game_inbox: Vec<(PeerId, u8, i32, i32)>,
+    game_inbox_overflow: bool,
     /// Host-driven enemy records received this frame (cleared like the
     /// enemy inbox).
     netai_inbox: Vec<(PeerId, coop_net::NetAiEntry)>,
@@ -881,6 +914,12 @@ impl Net {
     /// Returns `None` when networking is off or misconfigured (logged, and `offline_status` says why).
     pub fn from_config() -> Option<Self> {
         let cfg = settings::net();
+        let test_count = settings::wolf_test_count();
+        if test_count > 0 {
+            publish_link(Link::Off);
+            log::line(&format!("wolf test: starting {test_count} in-process echo peer(s)"));
+            return Some(Self::wolf_test_session(test_count));
+        }
         let invite_lobby = pending_invite_lobby();
         publish_link(Link::Off);
         // The items decide; with no item used yet `auto_connect = 1` gives the old auto role.
@@ -949,6 +988,25 @@ impl Net {
         Some(net)
     }
 
+    fn wolf_test_session(count: usize) -> Self {
+        const FORMATION: [[f32; 2]; crate::peers::MAX_PEERS] =
+            [[-1.5, 0.0], [1.5, 0.0], [0.0, -1.5], [-1.5, -1.5], [1.5, -1.5]];
+        let cfg = NetSettings { loopback: true, ..NetSettings::default() };
+        let (hub, mut echoes) = EchoPeer::hub_of(count, 0, &cfg);
+        if count > 1 {
+            for (echo, offset) in echoes.iter_mut().zip(FORMATION) {
+                echo.offset = offset;
+            }
+        }
+        let transport = wrap(Box::new(Inert), hub.as_ref());
+        let mut host = Session::with_transport(transport, Role::Host, &cfg.password, "Wolf test");
+        host.set_max_peers(count as u8);
+        let mut net = Self::base(host, cfg);
+        net.role = RoleState::Loopback;
+        net.echoes = echoes;
+        net
+    }
+
     fn base(session: Session, cfg: NetSettings) -> Self {
         let now = Instant::now();
         Self {
@@ -958,6 +1016,7 @@ impl Net {
             reject_notice: None,
             refusals_said: Vec::new(),
             relay_log: (now, (0, 0)),
+            recovery: RecoveryTravel::default(),
             last_send: now,
             slots: Default::default(),
             last_peer: None,
@@ -978,6 +1037,7 @@ impl Net {
             damage_inbox: Vec::new(),
             posture_inbox: Vec::new(),
             game_inbox: Vec::new(),
+            game_inbox_overflow: false,
             netai_inbox: Vec::new(),
             bulk_inbox: Vec::new(),
             netai_bytes: 0,
@@ -1175,6 +1235,17 @@ impl Net {
         set_intent(Intent::Solo);
     }
 
+    /// Discard the delayed frames belonging to the previous shot or world.
+    pub fn clear_pack_stream(&mut self) {
+        for echo in &mut self.echoes { echo.line.clear(); }
+        for peer in self.slots.iter_mut().flatten() {
+            peer.history.clear();
+            peer.remote = None;
+        }
+        crate::native::clear_inboxes();
+        drop(crate::native::take_outbound());
+    }
+
     /// Call every frame with the local player (None while loading/in menus).
     pub fn on_frame(&mut self, player: Option<Chr>, anim: i32, motion: &mut crate::motion::Motion) {
         let now = Instant::now();
@@ -1207,8 +1278,8 @@ impl Net {
             mask |= 1 << p.id.slot();
         }
         let anchored = crate::bossrules::spectate_streaming_anchored();
-        let forward = mask != 0 && !anchored;
-        crate::native::set_forward(if anchored { 0 } else { mask });
+        let forward = mask != 0 && !anchored && !crate::wolf_pack::replay_paused();
+        crate::native::set_forward(if forward { mask } else { 0 });
         for (ptype, data) in crate::native::take_outbound() {
             if forward {
                 self.send_raw_masked(mask, ptype, &data, now);
@@ -1220,6 +1291,10 @@ impl Net {
         }
         // Native session (nsession.rs): sends nothing unless native_session = 1 queued something.
         crate::nsession::pump(&mut self.session, now);
+
+        let spectating = crate::bossrules::spectating();
+        let actor = player.filter(|_| !crate::game::load_pending());
+        let recovery = self.recovery.update(actor, actor.and_then(Chr::hp), spectating);
 
         // One peer: every frame (v7.5). More: `snapshot_hz_multi` (each goes to all of them).
         let every = match self.peer_count() {
@@ -1259,6 +1334,8 @@ impl Net {
                 }
                 None => Snapshot { hidden: true, ..Default::default() },
             };
+            snap.recovery = recovery;
+            snap.spectating = spectating;
             if let Some(p) = player
                 && !snap.hidden
                 && crate::tuning::ghost_motion()
@@ -1268,7 +1345,7 @@ impl Net {
             // A cutscene moves the player by script: the others hide our puppet meanwhile
             // (hidden, which a loading screen reads like), and the party list says why.
             if player.is_some() && !snap.hidden && crate::cutscene::active() {
-                snap.hidden = true;
+                snap.hidden = !crate::wolf_pack::staged();
                 snap.cutscene = true;
             }
             snap.want_raw = crate::tuning::native_remote();
@@ -1375,13 +1452,16 @@ impl Net {
         // Every data event names its sender's slot; a slot out of range is not a peer.
         let peer = |slot: u8| PeerId::new(slot);
         match e {
-            Event::Snapshot { from, snap: s } => {
+            Event::Snapshot { from, snap: mut s } => {
                 let Some(id) = peer(from) else { return };
                 // Garbage from a peer (older build, half-loaded player) never
                 // reaches the ghost, the join teleport or the nameplate:
                 // everything downstream reads `remote`.
                 if !s.hidden && !(crate::game::sane_pos(s.pos) && crate::game::sane_angle(s.angle)) {
                     return;
+                }
+                if settings::wolf_test() && s.max_hp > 0 && !s.hidden {
+                    s.hp = crate::wolf_pack::hp(id, s.max_hp);
                 }
                 self.slot_mut(id).on_snapshot(now, s);
             }
@@ -1397,6 +1477,10 @@ impl Net {
                 // from a slot no longer linked (Steam: the lobby role switched within this
                 // Net) belongs to nobody here. One link (P1): every queued bulk goes, as v7.5
                 // cleared them all on `Connected`.
+                if self.is_client() && id.is_host() {
+                    self.game_inbox.clear();
+                    self.game_inbox_overflow = false;
+                }
                 let session = &self.session;
                 self.bulk_inbox.retain(|(from, _, _)| {
                     *from != id && session.link_state(from.slot()) == Some(coop_net::State::Connected)
@@ -1483,11 +1567,13 @@ impl Net {
             Event::Game { from, kind, a, b } => {
                 let Some(id) = peer(from) else { return };
                 if self.game_inbox.len() >= MAX_GAME_INBOX {
+                    self.game_inbox_overflow = true;
                     self.game_inbox.remove(0);
                 }
                 self.game_inbox.push((id, kind, a, b));
             }
             Event::PlayerRaw { from, ptype, data } => {
+                if crate::wolf_pack::replay_paused() { return; }
                 let Some(id) = peer(from) else { return };
                 let epoch = self.epoch_of(from);
                 if !crate::nsession::on_raw(id, ptype, &data, epoch) && !crate::artfx::on_raw(id, ptype, &data) {
@@ -1841,6 +1927,8 @@ impl Net {
         self.session.pending_events_to(id.slot())
     }
 
+    pub fn join_events_lost(&self) -> bool { self.game_inbox_overflow }
+
     pub fn take_game_events_from(&mut self) -> Vec<(PeerId, u8, i32, i32)> {
         std::mem::take(&mut self.game_inbox)
     }
@@ -1914,6 +2002,68 @@ mod tests {
 
     fn snap(hp: i32, hidden: bool) -> Snapshot {
         Snapshot { hp, hidden, pos: [1.0, 2.0, 3.0], ..Default::default() }
+    }
+
+    #[test]
+    fn second_wolf_echoes_player_state_and_animation_after_one_second() {
+        let mut net = Net::wolf_test_session(1);
+        let mut now = Instant::now();
+        for _ in 0..40 {
+            net.session.poll(now);
+            net.echoes[0].tick(now);
+            now += Duration::from_millis(50);
+        }
+        assert_eq!(net.session.peers().len(), 1);
+        let sent = snap(75, false);
+        net.session.send_snapshot(sent, now);
+        let payload = b"animation-test-frame";
+        assert!(net.session.send_player_raw_to(1, 1, payload, now));
+        net.echoes[0].tick(now);
+        net.echoes[0].tick(now + LOOPBACK_DELAY - Duration::from_millis(1));
+        assert!(!net.session.poll(now + LOOPBACK_DELAY - Duration::from_millis(1)).iter()
+            .any(|e| matches!(e, Event::Snapshot { .. } | Event::PlayerRaw { .. })));
+        let due = now + LOOPBACK_DELAY;
+        net.echoes[0].tick(due);
+        let returned = net.session.poll(due);
+        assert!(returned.iter().any(|e| matches!(e,
+            Event::Snapshot { from: 1, snap } if snap.pos == sent.pos && snap.hp == sent.hp)));
+        assert!(returned.iter().any(|e| matches!(e,
+            Event::PlayerRaw { from: 1, ptype: 1, data } if data == payload)));
+    }
+
+    #[test]
+    fn pack_echoes_use_distinct_slots_positions_and_animation_delays() {
+        let mut net = Net::wolf_test_session(3);
+        let mut now = Instant::now();
+        for _ in 0..40 {
+            net.session.poll(now);
+            for echo in &mut net.echoes { echo.tick(now); }
+            now += Duration::from_millis(50);
+        }
+        assert_eq!(net.session.peers().len(), 3);
+        let sent = snap(75, false);
+        net.session.send_snapshot(sent, now);
+        for slot in 1..=3 {
+            assert!(net.session.send_player_raw_to(slot, 1, &[slot], now));
+        }
+        for echo in &mut net.echoes { echo.tick(now); }
+        let expected = [[-0.5, 2.0, 3.0], [2.5, 2.0, 3.0], [1.0, 2.0, 1.5]];
+        for (i, pos) in expected.into_iter().enumerate() {
+            let slot = (i + 1) as u8;
+            let due = now + LOOPBACK_DELAY + ECHO_DELAY_STEP * i as u32;
+            for echo in &mut net.echoes { echo.tick(due); }
+            let mut positions = Vec::new();
+            let mut animations = Vec::new();
+            for ev in net.session.poll(due) {
+                match ev {
+                    Event::Snapshot { from, snap } => positions.push((from, snap.pos, snap.hp)),
+                    Event::PlayerRaw { from, ptype: 1, data } => animations.push((from, data)),
+                    _ => {}
+                }
+            }
+            assert_eq!(positions, [(slot, pos, sent.hp)]);
+            assert_eq!(animations, [(slot, vec![slot])]);
+        }
     }
 
     #[test]
@@ -2004,6 +2154,25 @@ mod tests {
         p.on_snapshot(t2, snap(50, false));
         assert_eq!(p.dead_since(), None);
         assert_eq!(p.remote_smoothed(0), Some(([1.0, 2.0, 3.0], 0.0)));
+    }
+
+    #[test]
+    fn personal_respawn_is_advertised_until_the_next_voluntary_load() {
+        let mut travel = RecoveryTravel::default();
+        let player = Some(Chr(1));
+        assert!(!travel.update(player, Some(100), false));
+        assert!(travel.update(player, Some(0), true));
+        for _ in 0..600 { assert!(travel.update(None, None, false)); }
+        assert!(travel.update(player, Some(100), false));
+        assert!(travel.update(player, Some(100), false));
+        assert!(!travel.update(None, None, false));
+        assert!(!travel.update(player, Some(100), false));
+        assert!(travel.update(player, Some(0), false));
+        assert!(!travel.update(player, Some(50), false)); // in-place resurrection
+        assert!(!travel.update(None, None, false));
+        assert!(!travel.update(player, Some(100), false));
+        assert!(travel.update(player, Some(0), true));
+        assert!(travel.update(Some(Chr(2)), Some(100), false)); // streamed respawn
     }
 
     /// `loopback_peers`: echo sessions join a host whose real transport is dead (Inert, as a

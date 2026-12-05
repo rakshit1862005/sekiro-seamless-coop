@@ -47074,7 +47074,7 @@ impl OBJ_ACT_PARAM_ST {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[allow(non_camel_case_types)]
 #[repr(C)]
 pub struct PHANTOM_PARAM_ST {

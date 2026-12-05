@@ -44,6 +44,8 @@ set "S=%BUILD_DIR%\coop-sekiro"
 if exist "%S%" rmdir /s /q "%S%"
 mkdir "%S%\CoopSekiro\licenses" || (pause & exit /b 1)
 copy /y "%LAUNCHER_EXE%" "%S%\" >nul || (pause & exit /b 1)
+copy /y "%ROOT%\ship-public\Test Second Wolf.cmd" "%S%\" >nul || (pause & exit /b 1)
+copy /y "%ROOT%\ship-public\Test Wolf Pack.cmd" "%S%\" >nul || (pause & exit /b 1)
 copy /y "%ROOT%\ship-public\HOW-TO-PLAY.txt" "%S%\" >nul || (pause & exit /b 1)
 copy /y "%ROOT%\ship-public\UDP-GUIDE.txt" "%S%\" >nul || (pause & exit /b 1)
 copy /y "%CARGO_TARGET_DIR%\release\sekiro_coop.dll" "%S%\CoopSekiro\" >nul || (pause & exit /b 1)
@@ -56,7 +58,7 @@ copy /y "%ROOT%\ship-public\licenses\*" "%S%\CoopSekiro\licenses\" >nul || (paus
 set "Z=%BUILD_DIR%\coop-sekiro-v%VER%.zip"
 if exist "%Z%" del "%Z%"
 pushd "%S%" || (pause & exit /b 1)
-"%SystemRoot%\System32\tar.exe" -a -c -f "%Z%" coop_sekiro_launcher.exe HOW-TO-PLAY.txt UDP-GUIDE.txt CoopSekiro || (popd & pause & exit /b 1)
+"%SystemRoot%\System32\tar.exe" -a -c -f "%Z%" coop_sekiro_launcher.exe "Test Second Wolf.cmd" "Test Wolf Pack.cmd" HOW-TO-PLAY.txt UDP-GUIDE.txt CoopSekiro || (popd & pause & exit /b 1)
 popd
 popd
 echo Ready: %Z%

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Standalone drag-and-drop launcher for CooP Sekiro"
 
+[dependencies]
+sekiro.workspace = true
+
 [[bin]]
 name = "coop_sekiro_launcher"
 path = "src/main.rs"

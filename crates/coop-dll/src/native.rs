@@ -291,7 +291,7 @@ fn clear_inbox(i: usize) {
     }
 }
 
-fn clear_inboxes() {
+pub(crate) fn clear_inboxes() {
     for i in 0..MAX_PLAYERS {
         clear_inbox(i);
     }
@@ -566,7 +566,7 @@ fn solid_vtable() -> Option<usize> {
     for i in 0..=PLAYER_INS_SLOTS {
         copy.push(read_ptr(vt - 8 + 8 * i)?);
     }
-    copy[1 + SLOT_PHANTOM_ROW] = crate::ghost::ghost_phantom_row as *const () as usize;
+    copy[1 + SLOT_PHANTOM_ROW] = native_outfit_row as *const () as usize;
     let copy: &'static mut [usize] = copy.leak();
     let addr = copy.as_ptr() as usize + 8;
     rtti::register_vtable_copy(addr);
@@ -576,6 +576,11 @@ fn solid_vtable() -> Option<usize> {
 }
 
 // --- Game-thread helpers ------------------------------------------------------
+
+extern "C" fn native_outfit_row(chr: usize) -> i32 {
+    peer_of_chr(chr).and_then(crate::wolf_appearance::material_id)
+        .unwrap_or_else(|| crate::ghost::ghost_phantom_row(chr))
+}
 
 fn wcm() -> Option<usize> {
     read_ptr(module_base() + WORLD_CHR_MAN_RVA)
@@ -812,6 +817,8 @@ struct PeerNative {
 
 #[derive(Default)]
 pub struct Native {
+    materials: crate::wolf_appearance::WolfMaterials,
+    last_echo_target_sample: Option<Instant>,
     /// The peers' Net remotes (`Kind::Net`): at most one per peer, sorted by peer id.
     remotes: Vec<Remote>,
     peer_state: BTreeMap<PeerId, PeerNative>,
@@ -928,7 +935,11 @@ impl Native {
             .map(|p| {
                 let snap = p.snapshot.map(|s| (s.hp, s.block));
                 let has = self.remote_of(p.id).is_some();
-                NetWant { peer: p.id, want: want_rule(on, connected, snap, here, has, settled), hp: p.hp() }
+                let mut want = want_rule(on, connected, snap, here, has, settled);
+                if crate::settings::wolf_test() && p.hp() == Some(0) {
+                    want = crate::wolf_pack::staged() && on && connected && settled && p.in_block(here);
+                }
+                NetWant { peer: p.id, want, hp: p.hp() }
             })
             .collect()
     }
@@ -1001,6 +1012,7 @@ impl Native {
     /// The world was rebuilt (or is being): touch nothing, remember the
     /// remotes for `tick` (deleted / PGD slots freed once the world settled).
     pub fn forget(&mut self, why: &str) {
+        self.materials.world_changed();
         RECV_ACTIVE.store(0, Ordering::Relaxed);
         clear_inboxes();
         self.tee_on = None;
@@ -1313,6 +1325,13 @@ impl Native {
                 ));
                 self.finish_spawn(&mut r, player);
                 log_checks(&r, player, "N1 spawn");
+                if crate::settings::wolf_test() {
+                    crate::dialog::game_notice(
+                        format!("Wolf {} spawned. Move or attack to see the echo.", peer.slot()),
+                        crate::dialog::Importance::Membership,
+                        8,
+                    );
+                }
                 let at = self.remotes.iter().position(|q| q.peer > Some(peer)).unwrap_or(self.remotes.len());
                 self.remotes.insert(at, r);
                 self.last_create = Some((peer, Instant::now()));
@@ -1327,7 +1346,7 @@ impl Native {
                 let wait = Duration::from_secs(10 * st.fails.min(6) as u64);
                 st.retry_at = Some(Instant::now() + wait);
                 log::line(&format!(
-                    "native: N1 spawn for peer slot {} failed ({e}), ghost fallback, retry in {} s (failure {})",
+                    "native: N1 spawn for peer slot {} failed ({e}), retry in {} s (failure {})",
                     peer.slot(),
                     wait.as_secs(),
                     st.fails
@@ -1392,6 +1411,22 @@ impl Native {
             i += 1;
         }
 
+        let mut active = 0u8;
+        if crate::tuning::native_solid() {
+            for r in &self.remotes {
+                if r.seen_in_set && let Some(id) = r.peer {
+                    active |= 1 << id.index();
+                }
+            }
+        }
+        self.materials.update(active, crate::settings::wolf_rim_strength());
+        if crate::settings::wolf_test()
+            && self.last_echo_target_sample.is_none_or(|t| t.elapsed() >= Duration::from_secs(4))
+            && let Some(echo) = self.remotes.iter().find(|r| r.seen_in_set)
+        {
+            self.last_echo_target_sample = Some(Instant::now());
+            crate::activation::sample_echo_targets(player, echo.chr);
+        }
         self.dress_when_due(player);
 
         // The tee counts packets for N0 and forwards them for N1.
@@ -1535,8 +1570,26 @@ impl Native {
     /// throw, a game warp).
     pub fn follow_peers(&mut self, net: Option<&crate::net::Net>) {
         let now = Instant::now();
+        let lead = if crate::wolf_pack::staged() {
+            crate::game::player().and_then(|p| p.position().zip(p.angle()))
+        } else { None };
         for r in &self.remotes {
             let Some(peer) = r.peer else { continue };
+            if crate::wolf_pack::staged() {
+                let pin = self.pins.entry(peer).or_default();
+                if let Some((anchor, angle)) = lead
+                    && let Some(pos) = crate::wolf_pack::scene_position(peer, anchor, angle)
+                    && r.seen_in_set && r.chr.set_position(pos, angle)
+                    && let (Some(phys), Some(cur)) = (r.chr.physics(), r.chr.position4()) {
+                    hook::set_target(pin_slot(peer), phys, [pos[0], pos[1], pos[2], cur[3]]);
+                    pin.on = true;
+                    pin.last = None;
+                    pin.easing = false;
+                } else {
+                    pin.release(peer);
+                }
+                continue;
+            }
             let target = net
                 .and_then(|n| n.peer(peer))
                 .and_then(|p| p.remote_smoothed(NATIVE_POS_DELAY_MS))

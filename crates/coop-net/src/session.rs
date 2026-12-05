@@ -2046,6 +2046,72 @@ mod tests {
         assert_eq!((c.me(), c2.me()), (1, 2));
     }
 
+    #[test]
+    fn late_join_checkpoint_reaches_only_the_new_guest_over_udp() {
+        use crate::protocol::{FLAG_DUMP_OK, decode_flag_dump, encode_flag_dump};
+        let (mut host, mut first) = pair("party", "party");
+        host.set_max_peers(2);
+        first.set_uid(1);
+        let mut now = Instant::now();
+        pump(&mut host, &mut first, &mut now, 3);
+        let addr = host.local_addr().unwrap();
+        let mut late = Session::new("127.0.0.1:0".parse().unwrap(), Role::Client { host: addr }, "party", "late").unwrap();
+        late.set_uid(2);
+        pump(&mut host, &mut late, &mut now, 3);
+        let records = vec![(11_100_000, vec![0x80; 128])];
+        assert!(host.send_bulk_to(late.me(), 1, &encode_flag_dump(FLAG_DUMP_OK, 41, &records), now));
+        assert!(host.send_bulk_to(late.me(), 8, &2u32.to_le_bytes(), now));
+        let (_, established) = pump(&mut host, &mut first, &mut now, 8);
+        let (_, joined) = pump(&mut host, &mut late, &mut now, 8);
+        assert!(!established.iter().any(|e| matches!(e, Event::Bulk { kind: 1 | 8, .. })));
+        let data = joined.iter().find_map(|e| match e {
+            Event::Bulk { from: 0, kind: 1, data } => Some(data),
+            _ => None,
+        }).expect("the new guest receives the host checkpoint");
+        assert_eq!(decode_flag_dump(data), Some((FLAG_DUMP_OK, 41, records)));
+        assert!(joined.contains(&Event::Bulk { from: 0, kind: 8, data: 2u32.to_le_bytes().to_vec() }));
+    }
+
+    #[test]
+    fn boss_state_and_personal_returns_reach_both_guests_over_udp() {
+        use crate::protocol::{NETAI_ACTION_LEN, NETAI_BEHAVIOR_LEN, NETAI_MOVE_LEN};
+        let (mut host, mut first) = pair("party", "party");
+        host.set_max_peers(2);
+        first.set_uid(1);
+        let mut now = Instant::now();
+        pump(&mut host, &mut first, &mut now, 3);
+        let addr = host.local_addr().unwrap();
+        let mut second = Session::new("127.0.0.1:0".parse().unwrap(), Role::Client { host: addr }, "party", "second").unwrap();
+        second.set_uid(2);
+        pump(&mut host, &mut second, &mut now, 3);
+        pump(&mut host, &mut first, &mut now, 3);
+        let entry = NetAiEntry {
+            id: 1110801, hp: 1278, beh_seq: 7, act_seq: 9,
+            movement: Some(vec![1; NETAI_MOVE_LEN]),
+            behavior: Some(vec![2; NETAI_BEHAVIOR_LEN]),
+            action: Some(vec![3; NETAI_ACTION_LEN]),
+        };
+        assert!(host.send_netai(std::slice::from_ref(&entry), now) > 0);
+        let (_, one) = pump(&mut host, &mut first, &mut now, 3);
+        let (_, two) = pump(&mut host, &mut second, &mut now, 3);
+        let boss = Event::NetAi { from: 0, list: vec![entry] };
+        assert!(one.contains(&boss) && two.contains(&boss));
+        // Either the host or a guest can be the spectator. Both other sessions see
+        // the same state, including the recovery marker on its first living snapshot.
+        for from in [0, first.me()] {
+            for (hp, spectating) in [(0, true), (200, false)] {
+                let snapshot = Snapshot { hp, block: 3, pos: [17.0, 2.0, 4.0], recovery: true, spectating, ..Default::default() };
+                if from == 0 { host.send_snapshot(snapshot, now); } else { first.send_snapshot(snapshot, now); }
+                let (host_events, guest_events) = pump(&mut host, &mut first, &mut now, 3);
+                let (_, second_events) = pump(&mut host, &mut second, &mut now, 3);
+                for events in [if from == 0 { guest_events } else { host_events }, second_events] {
+                    assert!(events.iter().any(|e| matches!(e, Event::Snapshot { from: id, snap } if
+                        *id == from && snap.hp == hp && snap.pos == snapshot.pos && snap.recovery && snap.spectating == spectating)));
+                }
+            }
+        }
+    }
+
     // --- Star through the host: 3..6 sessions over an in-memory mesh (wire v10, P2) ---
 
     type Filter = Box<dyn FnMut(SocketAddr, SocketAddr, &[u8]) -> bool + Send>;

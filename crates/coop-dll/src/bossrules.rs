@@ -186,14 +186,8 @@ const PEER_BOSS_GRACE: Duration = Duration::from_secs(15);
 const DEFEAT_WINDOW: Duration = Duration::from_secs(10);
 /// Our fight counts as the friend's when they are this close (their `EV_BOSS` missed).
 const FRIEND_NEAR_M: f32 = 60.0;
-/// Waiting on the death screen longer than this wakes us up.
-const SPECTATE_MAX: Duration = Duration::from_secs(5 * 60);
 /// The friend must be gone this long before we stop waiting for them.
 const GONE_AFTER: Duration = Duration::from_secs(5);
-/// The friend's HP must stay at 0 this long (no revive) before it counts as a wipe. Only a
-/// fallback for a lost EV_DEATH: Sekiro's Resurrect choice waits without limit (live 2026-10-24:
-/// 5 s declared a wipe while the friend was still choosing, the friend lost the resurrection).
-const DEAD_AFTER: Duration = Duration::from_secs(90);
 /// Dead in `RELEASING` with no load and no death screen this long: force the reload,
 /// and again this long after it: force a warp to our idol.
 const RELEASING_STEP: Duration = Duration::from_secs(15);
@@ -857,6 +851,10 @@ fn flags_since(mark: u32) -> Vec<u32> {
 pub fn install() {
     // Script item grants (keyitems.rs): the GrantItems hook reads what each award gives.
     crate::keyitems::install();
+    if crate::settings::wolf_test() {
+        log::line("wolf pack: Sekiro owns the death screen, resurrection and reload");
+        return;
+    }
     let hooks: [(usize, &[u8], Fn4, &str, &AtomicUsize); 3] = [
         (RELOAD_RVA, &RELOAD_PROLOGUE, reload_detour, "boss reload (0xA8F7E0)", &RELOAD_TRAMP),
         (DEFEAT_RVA, &DEFEAT_PROLOGUE, defeat_detour, "system event (0x689260)", &DEFEAT_TRAMP),
@@ -946,16 +944,6 @@ fn should_release(state: u8, dead: bool, rest: bool) -> bool {
     rest && (matches!(state, SPEC_WAITING | SPEC_SPECTATE) || (dead && matches!(state, SPEC_OFF | SPEC_RELEASING)))
 }
 
-/// The wait is older than `SPECTATE_MAX`.
-fn spec_timeout(age: Duration) -> Option<&'static str> {
-    (age >= SPECTATE_MAX).then_some("timeout")
-}
-
-/// A watched peer died for good: its committed death, or HP 0 without a break for `DEAD_AFTER`.
-fn friend_wipe(hp_zero_for: Option<Duration>, ev_death: bool) -> bool {
-    ev_death || hp_zero_for.is_some_and(|d| d >= DEAD_AFTER)
-}
-
 /// Which call a phase-A release / hand-back / forced reload makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseCall {
@@ -1029,16 +1017,14 @@ fn replay_held_request(tag: &str) -> usize {
     ret
 }
 
-/// A rest (ours or any peer's) arrived. True when it was taken here: we wait (release),
+/// A rest (ours or any peer's) arrived. True if our spectator wait consumed it,
 /// or we are dead / releasing (the frame task forces the reload; a mailbox rest does nothing).
-pub fn rest_while_dead() -> bool {
+pub fn rest_while_dead(committed: bool) -> bool {
     let dead = main_player_hp().is_some_and(|hp| hp <= 0);
     if !should_release(SPEC_STATE.load(Ordering::Acquire), dead, true) {
         return false;
     }
-    if spectating() {
-        spectate_release("rest");
-    } else {
+    if !spectating() && (committed || SPEC_STATE.load(Ordering::Acquire) == SPEC_RELEASING) {
         FORCE_REQ.store(true, Ordering::Release);
     }
     true
@@ -1085,17 +1071,21 @@ pub fn boss_defeated_by(id: PeerId, entity: i32) {
     }
 }
 
-/// Pure: does peer `from`'s boss `entity` falling end the wait for `watch` / `wait_boss`?
-fn defeat_ends_wait(watch: &BTreeMap<PeerId, Watch>, wait_boss: i32, from: PeerId, entity: i32) -> bool {
-    watch.contains_key(&from) || (entity > 0 && entity == wait_boss)
+/// A defeat names the same encounter, even when different phases use different actors.
+fn defeat_ends_wait(wait_boss: i32, entity: i32) -> bool {
+    if entity <= 0 || wait_boss <= 0 { return false; }
+    match bosses::encounter_of(wait_boss) {
+        Some(enc) => enc.entities.contains(&entity) && !enc.hbd_intermediate.contains(&entity),
+        None => entity == wait_boss,
+    }
 }
 
 /// One peer we wait for on the death screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Watch {
-    /// Out of the fight, with the reason (sticky for this wait).
+    /// A committed death or a lost link after its grace period.
+    epoch: Option<u64>,
     out: Option<&'static str>,
-    dead_since: Option<Instant>,
     gone_since: Option<Instant>,
 }
 
@@ -1113,12 +1103,6 @@ struct Engage {
     down: bool,
     /// It started a boss fight within `PEER_BOSS_GRACE` (survives its load, world.rs `last_boss`).
     recent_boss: bool,
-}
-
-/// Companion is considered present in our block while alive OR still within the `DEAD_AFTER`
-/// grace window on `hp == 0` (so a companion currently on their Resurrect prompt keeps us in spectate).
-fn peer_here(snap: Option<Snapshot>, here: Option<i32>, dead_for: Option<Duration>) -> bool {
-    snap.is_some_and(|r| here == Some(r.block) && (r.hp > 0 || dead_for.is_none_or(|d| d < DEAD_AFTER)))
 }
 
 /// Pure decision for whether a Phase B spectate release runs the clean Idol victory warp
@@ -1157,35 +1141,27 @@ fn engaged_ids(list: &[Engage], our_fight: bool) -> Vec<PeerId> {
     list.iter().filter(|e| (e.boss || (our_fight && (e.near || e.recent_boss))) && e.here && !e.down).map(|e| e.id).collect()
 }
 
-/// One frame of a watched peer during the wait: dead `DEAD_AFTER` (5 s) = "wipe", out of our block 5 s =
-/// "friend left the block" (the old single-friend timers, per peer).
-fn watch_step(w: &mut Watch, snap: Option<Snapshot>, here: Option<i32>, now: Instant) {
-    if w.out.is_some() {
-        return;
-    }
-    if snap.is_some_and(|r| r.hp <= 0) {
-        let since = *w.dead_since.get_or_insert(now);
-        if friend_wipe(Some(now.duration_since(since)), false) {
-            w.out = Some("wipe");
-            return;
-        }
-    } else {
-        w.dead_since = None;
-    }
-    if snap.is_some_and(|r| here == Some(r.block)) {
+/// Missing snapshots, different map blocks and zero HP at a resurrection prompt
+/// all keep a connected player in the party. Only a lost link gets a grace timer.
+fn watch_step(w: &mut Watch, present: bool, committed: bool, recovered: bool, now: Instant) {
+    if present {
         w.gone_since = None;
+        if committed {
+            w.out = Some("wipe");
+        } else if recovered || w.out == Some("disconnected") {
+            w.out = None;
+        }
     } else if now.duration_since(*w.gone_since.get_or_insert(now)) >= GONE_AFTER {
-        w.out = Some("friend left the block");
+        w.out = Some("disconnected");
     }
 }
 
-/// The wait ends once every watched peer is out: "wipe" only when each of them died, else
-/// another peer's reason (no wipe: somebody lives).
+/// After any disconnections settle, a wipe requires every remaining member to be down.
 fn wait_verdict(watch: &BTreeMap<PeerId, Watch>) -> Option<&'static str> {
     if watch.is_empty() || watch.values().any(|w| w.out.is_none()) {
         return None;
     }
-    if watch.values().all(|w| w.out == Some("wipe")) {
+    if watch.values().any(|w| w.out == Some("wipe")) {
         return Some("wipe");
     }
     watch.values().filter_map(|w| w.out).find(|&r| r != "wipe")
@@ -1324,6 +1300,13 @@ pub fn take_notices() -> Vec<(String, u64)> {
 /// A peer had a loading screen after `t` (as `Net::friend_loaded_since`, per peer).
 fn loaded_since(p: &PeerFrame, t: Instant) -> bool {
     p.loaded_at.is_some_and(|l| l > t)
+}
+
+fn party_member_down(world: &World, p: &PeerFrame) -> bool {
+    crate::persist::peer_currently_dead(
+        world.peer_down(p.id) || p.snapshot.is_some_and(|s| s.spectating),
+        world.peer_death_at(p.id), p.loaded_at, p.alive(),
+    )
 }
 
 /// The name shown for `p` (net.rs' compat name while no peer is in the set, e.g. a link
@@ -1687,7 +1670,7 @@ impl BossRules {
         let now = Instant::now();
         self.no_player_since = None;
         // A cutscene (ours or any peer's) stops the clocks that would end a wait or force a
-        // reload: SPECTATE_MAX (`spec_since`) and DEAD_IDLE_MAX (`dead_idle_since`).
+        // reload. Exclude cinematics from the displayed wait and the idle watchdog.
         let dt = self.last_frame.replace(now).map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
         if crate::cutscene::any_in_cutscene() {
             for t in [self.spec_since.as_mut(), self.dead_idle_since.as_mut()].into_iter().flatten() {
@@ -1718,7 +1701,9 @@ impl BossRules {
                 self.defeat = Some((entity, now));
                 self.defeat_handled_at = Some(now);
                 send(&mut net, world::EV_BOSS, 2, entity);
-                release = Some("boss defeated");
+                if !spectating() || defeat_ends_wait(self.wait_boss, entity) {
+                    release = Some("boss defeated");
+                }
             }
         }
 
@@ -1843,9 +1828,9 @@ impl BossRules {
                     boss: world.peer_boss(p.id).is_some(),
                     recent_boss: world.peer_recent_boss(p.id, PEER_BOSS_GRACE),
                     near: r.zip(me_pos).is_some_and(|(r, q)| game::distance(r.pos, q) <= FRIEND_NEAR_M),
-                    here: peer_here(r, here, p.dead_since.map(|t| t.elapsed())),
+                    here: p.in_block(here),
                     // Down on its death screen, or its death committed and no load since (the reload).
-                    down: world.peer_down(p.id) || world.peer_death_at(p.id).is_some_and(|t| !loaded_since(p, t)),
+                    down: party_member_down(world, p),
                 }
             })
             .collect();
@@ -1855,10 +1840,12 @@ impl BossRules {
         // fight's boss: our gauge, else an engaged peer's boss, else our recent gauge.
         let fight_boss = gauge
             .map(|g| g.0)
-            .or(engaged.iter().find_map(|&id| world.peer_boss(id)).map(|b| b.0))
-            .or((self.last_gauge > 0 && self.gauge_seen_at.is_some_and(|t| now.duration_since(t) < GAUGE_RECENT)).then_some(self.last_gauge));
+            .or((self.last_gauge > 0 && recent_gauge).then_some(self.last_gauge))
+            .or(engaged.iter().find_map(|&id| world.peer_boss(id)).map(|b| b.0));
         let scripted = fight_boss.and_then(bosses::encounter_of).is_some_and(|e| e.scripted_loss);
-        let wanted_if_dead = tuning::boss_spectate() && connected && !engaged.is_empty() && !scripted && !game::remnant();
+        let party_alive = list.iter().any(|p| !p.down);
+        let wanted_if_dead = tuning::boss_spectate() && connected && party_alive && (our_fight || !engaged.is_empty())
+            && !scripted && !game::remnant();
         static DEATH_LOGGED: AtomicBool = AtomicBool::new(false);
         // v8.20: the verdict is latched on the first dead frame (the live one can drop between the
         // death and the reload); the latch is cleared when alive again and by hand_back / release.
@@ -2170,13 +2157,7 @@ impl BossRules {
             self.held_release = None;
             self.post_boss_revive = None;
             self.miniboss_dead_at = None;
-            // Whom this wait holds for: the peers engaged in our fight (two players: the friend).
-            self.watch = engaged.iter().map(|&id| (id, Watch::default())).collect();
-            if self.watch.is_empty()
-                && let Some(p) = peers.first()
-            {
-                self.watch.insert(p.id, Watch::default());
-            }
+            self.watch = peers.iter().map(|p| (p.id, Watch::default())).collect();
             self.cam_target = None;
             self.friend_gone_since = None;
             self.link_lost_since = None;
@@ -2192,9 +2173,10 @@ impl BossRules {
             let boss = self
                 .gauge
                 .map(|g| g.0)
-                .or(self.watch.keys().find_map(|&id| world.peer_boss(id)).map(|b| b.0))
                 .or((self.last_gauge > 0 && self.gauge_seen_at.is_some_and(|t| now.duration_since(t) < GAUGE_RECENT)).then_some(self.last_gauge))
                 .or(mini)
+                .or_else(|| self.mini_near.filter(|n| now.duration_since(n.5) < MINI_NEAR_KEEP && n.1 <= MINI_NEAR_M).map(|n| n.0))
+                .or_else(|| engaged.iter().find_map(|&id| world.peer_boss(id)).map(|b| b.0))
                 .unwrap_or(-1);
             self.wait_boss = boss;
             self.wait_enc = bosses::encounter_of(boss);
@@ -2224,11 +2206,10 @@ impl BossRules {
             send(net, world::EV_DOWN, 1, 0);
         }
         if spectating() {
-            // A peer that joins our fight during the wait holds it too.
-            for &id in engaged {
-                if !self.watch.contains_key(&id) {
-                    log::line(&format!("spectate: peer {} joined the fight, waiting for it too", id.slot()));
-                    self.watch.insert(id, Watch::default());
+            for p in peers.iter() {
+                let w = self.watch.entry(p.id).or_default();
+                if w.epoch != Some(p.epoch) {
+                    *w = Watch { epoch: Some(p.epoch), ..Watch::default() };
                 }
             }
             for (id, why) in outs {
@@ -2239,7 +2220,7 @@ impl BossRules {
             }
             // A boss that fell on a peer's side ends the wait only when it is our fight's.
             for (id, entity) in defeated {
-                if defeat_ends_wait(&self.watch, self.wait_boss, id, entity) {
+                if defeat_ends_wait(self.wait_boss, entity) {
                     release.get_or_insert("boss defeated");
                 } else {
                     log::line(&format!(
@@ -2365,49 +2346,17 @@ impl BossRules {
                     tuning::debug_hotkeys(),
                 ));
 
-                // Each watched peer: at 0 HP for DEAD_AFTER (90 s fallback, no revive) = dead, out of
-                // our block for 5 s = gone (or its committed EV_DEATH / EV_DOWN / gauge-gone,
-                // `peer_out`). HP back above 0 (a resurrection) cancels its timer.
-                for (id, w) in self.watch.iter_mut() {
-                    // A peer in a cutscene reads hidden, which the timers would count as gone.
-                    if peers.by_id(*id).is_some_and(|p| p.cutscene) {
-                        w.gone_since = None;
-                        continue;
-                    }
-                    let was = w.out;
-                    watch_step(w, peers.by_id(*id).and_then(|p| p.snapshot), here, now);
-                    if was.is_none()
-                        && let Some(why) = w.out
-                    {
-                        log::line(&format!("spectate: peer {} is out of the fight ({why})", id.slot()));
-                    }
+                for (id, w) in &mut self.watch {
+                    let peer = peers.by_id(*id);
+                    let committed = peer.is_some_and(|p| party_member_down(world, p));
+                    let recovered = peer.is_some_and(|p| p.alive() && p.snapshot.is_some_and(|s| s.recovery));
+                    watch_step(w, peer.is_some(), committed, recovered, now);
                 }
-                // Hard triggers first (§40): they win over a pending "boss defeated" check
-                // below. Any peer's rest arrives through RELEASE_REQ; then the link drop, every
-                // watched peer out (a wipe only when each of them died, `wait_verdict`; a
-                // watched peer that dropped its link is out after GONE_AFTER and the camera
-                // switches to another living one meanwhile), the age limit and our own rest.
-                let mut hard: Option<&'static str> = None;
-                if let Some(req) = RELEASE_REQ.lock().ok().and_then(|mut r| r.take()) {
-                    if matches!(req, "wipe" | "rest") {
-                        hard = Some(req);
-                    } else if release.is_none() {
-                        release = Some(req);
-                    }
-                }
-                if hard.is_none() {
-                    hard = self.gone_reason(connected, peers, here, now);
-                }
-                if hard.is_none() {
-                    hard = wait_verdict(&self.watch);
-                }
-                if hard.is_none() {
-                    hard = self.spec_since.and_then(|t| spec_timeout(t.elapsed()));
-                }
-                if hard.is_none() && self.spec_since.is_some_and(crate::restsync::rest_after) {
-                    hard = Some("rest");
-                }
-                if let Some(h) = hard {
+                let confirmed_wipe = RELEASE_REQ.lock().ok().and_then(|mut r| r.take());
+                let hard = confirmed_wipe.or_else(|| self.gone_reason(connected, peers, here, now))
+                    .or_else(|| wait_verdict(&self.watch));
+                // A matching victory takes precedence if the last fighter also fell.
+                if release.is_none() && self.defeat_wait.is_none() && let Some(h) = hard {
                     self.defeat_wait = None;
                     release = Some(h);
                 }
@@ -2417,14 +2366,14 @@ impl BossRules {
                     self.f8_down = down;
                     edge
                 };
-                if release.is_none() && (wake || f8_edge) {
+                if release.is_none() && tuning::debug_hotkeys() && (wake || f8_edge) {
                     release = Some("user");
                 }
                 // The friend killed the miniboss we died to (loaded here, now at 0 HP): allow
                 // `enemies.rs::loot_step` up to `LOOT_SETTLE_MAX` (or `persist::rewarded`) to
                 // credit Sen/XP before the reload runs.
                 if release.is_none()
-                    && self.wait_mini
+                    && self.wait_mini && self.wait_enc.is_none()
                     && game::chr_by_entity_id(self.wait_boss).and_then(|c| c.hp()).is_some_and(|h| h <= 0)
                 {
                     let dead_for = now.duration_since(*self.miniboss_dead_at.get_or_insert(now));
@@ -2444,7 +2393,7 @@ impl BossRules {
                 // now could bring the boss back here (its defeat flag not written yet).
                 // Wait for our HandleBossDefeat, the boss dead here, or 20 s.
                 if matches!(release, None | Some("boss defeated")) && (release.is_some() || self.defeat_wait.is_some()) {
-                    let ours = self.defeat_handled_at.is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+                    let ours = self.defeat.is_some_and(|(entity, t)| defeat_ends_wait(self.wait_boss, entity) && t.elapsed() < Duration::from_secs(30));
                     // A table boss: its encounter is defeated (a dead phase entity is not the end).
                     let boss_dead = match self.wait_enc {
                         Some(enc) => self.encounter_defeated(enc),
@@ -3002,10 +2951,6 @@ mod tests {
 
     use super::*;
 
-    fn snap(hp: i32, block: i32) -> Snapshot {
-        Snapshot { hp, block, ..Default::default() }
-    }
-
     fn eng(id: u8, boss: bool, near: bool, here: bool, down: bool) -> Engage {
         Engage { id: PeerId(id), boss, near, here, down, recent_boss: false }
     }
@@ -3060,50 +3005,41 @@ mod tests {
                 watch.get_mut(&PeerId(i)).unwrap().out = Some("wipe");
             }
             assert_eq!(wait_verdict(&watch), Some("wipe"), "{n} peers all dead");
-            // One of them left the block instead of dying: no wipe.
-            watch.get_mut(&PeerId(n)).unwrap().out = Some("friend left the block");
-            assert_eq!(wait_verdict(&watch), Some("friend left the block"));
+            // One member is still alive, even in another block.
+            watch.get_mut(&PeerId(n)).unwrap().out = None;
+            assert_eq!(wait_verdict(&watch), None);
         }
         assert_eq!(wait_verdict(&BTreeMap::new()), None);
     }
 
     #[test]
     fn only_our_fights_boss_defeat_ends_the_wait() {
-        let watch: BTreeMap<PeerId, Watch> = [(PeerId(1), Watch::default()), (PeerId(2), Watch::default())].into_iter().collect();
-        // A watched peer's kill ends it, whatever the entity says.
-        assert!(defeat_ends_wait(&watch, 3_000_800, PeerId(1), 0));
-        assert!(defeat_ends_wait(&watch, 3_000_800, PeerId(2), 3_000_801));
-        // Another group's boss in the same block: the wait goes on ...
-        assert!(!defeat_ends_wait(&watch, 3_000_800, PeerId(3), 3_000_900));
-        assert!(!defeat_ends_wait(&watch, -1, PeerId(3), 3_000_900));
-        assert!(!defeat_ends_wait(&watch, 3_000_800, PeerId(3), 0));
-        // ... unless it is the boss we wait for.
-        assert!(defeat_ends_wait(&watch, 3_000_800, PeerId(3), 3_000_800));
+        // Castle Genichiro changes actors. The tutorial, another boss and an unknown kill do not count.
+        assert!(defeat_ends_wait(1110800, 1110801));
+        assert!(!defeat_ends_wait(1110800, 1120800));
+        assert!(!defeat_ends_wait(1110800, 0));
+        assert!(!defeat_ends_wait(-1, 1110801));
+        assert!(!defeat_ends_wait(1110900, 1110900)); // Emma's intermediate defeat
+        assert!(defeat_ends_wait(1110900, 1110920));
+        assert!(defeat_ends_wait(3000800, 3000800));
     }
 
     #[test]
-    fn watched_peer_timers() {
+    fn spectator_waits_for_every_connected_player_without_a_time_limit() {
         let t = Instant::now();
-        let mut w = Watch::default();
-        watch_step(&mut w, Some(snap(0, 5)), Some(5), t);
-        assert_eq!(w.out, None);
-        watch_step(&mut w, Some(snap(0, 5)), Some(5), t + DEAD_AFTER);
-        assert_eq!(w.out, Some("wipe"));
-        // Sticky: alive again later does not bring it back into the wait.
-        watch_step(&mut w, Some(snap(100, 5)), Some(5), t + DEAD_AFTER * 2);
-        assert_eq!(w.out, Some("wipe"));
-        let mut g = Watch::default();
-        watch_step(&mut g, Some(snap(100, 6)), Some(5), t);
-        watch_step(&mut g, None, Some(5), t + GONE_AFTER - Duration::from_millis(1));
-        assert_eq!(g.out, None);
-        watch_step(&mut g, None, Some(5), t + GONE_AFTER);
-        assert_eq!(g.out, Some("friend left the block"));
-        // Back in the block in time: the timer restarts.
-        let mut b = Watch::default();
-        watch_step(&mut b, None, Some(5), t);
-        watch_step(&mut b, Some(snap(100, 5)), Some(5), t + Duration::from_secs(4));
-        watch_step(&mut b, None, Some(5), t + Duration::from_secs(8));
-        assert_eq!(b.out, None);
+        let later = t + Duration::from_secs(900);
+        let mut watch = BTreeMap::from([(PeerId(0), Watch::default()), (PeerId(2), Watch::default())]);
+        watch_step(watch.get_mut(&PeerId(0)).unwrap(), true, true, false, t);
+        watch_step(watch.get_mut(&PeerId(2)).unwrap(), true, false, false, later);
+        assert_eq!(wait_verdict(&watch), None);
+        watch_step(watch.get_mut(&PeerId(2)).unwrap(), true, true, false, later);
+        assert_eq!(wait_verdict(&watch), Some("wipe"));
+        watch_step(watch.get_mut(&PeerId(0)).unwrap(), true, false, true, later);
+        assert_eq!(wait_verdict(&watch), None);
+        watch_step(watch.get_mut(&PeerId(0)).unwrap(), false, false, false, later);
+        assert_eq!(wait_verdict(&watch), None);
+        watch_step(watch.get_mut(&PeerId(0)).unwrap(), false, false, false, later + GONE_AFTER);
+        assert_eq!(wait_verdict(&watch), Some("wipe"));
     }
 
     /// The camera (spectate_cam.rs `choose_target`) with the wait's peers: the nearest living
@@ -3193,19 +3129,6 @@ mod tests {
     }
 
     #[test]
-    fn friend_wipe_needs_90_s_or_ev_death() {
-        let s = Duration::from_secs;
-        // (f) HP 0 for 2 s, then back up (the caller clears the timer): no wipe.
-        assert!(!friend_wipe(Some(s(2)), false));
-        assert!(!friend_wipe(None, false));
-        // The Resurrect choice waits without limit: 60 s at 0 HP is no wipe (live 2026-10-24).
-        assert!(!friend_wipe(Some(s(60)), false));
-        assert!(friend_wipe(Some(s(90)), false));
-        // The committed death wipes at once.
-        assert!(friend_wipe(None, true));
-    }
-
-    #[test]
     fn release_call_decision() {
         assert_eq!(release_call(true, true), ReleaseCall::ReplayLoad);
         assert_eq!(release_call(true, false), ReleaseCall::OriginalReload);
@@ -3214,11 +3137,7 @@ mod tests {
     }
 
     #[test]
-    fn spectate_max_and_phase_b_release() {
-        // (g)
-        assert_eq!(spec_timeout(SPECTATE_MAX), Some("timeout"));
-        assert_eq!(spec_timeout(SPECTATE_MAX - Duration::from_secs(1)), None);
-        assert_eq!(SPECTATE_MAX, Duration::from_secs(300));
+    fn phase_b_release_uses_the_held_load() {
         // (h)
         assert_eq!(phase_b_release(1, true), ReleaseB::ReplayHeld);
         assert_eq!(phase_b_release(1, false), ReleaseB::NullReload);
@@ -3245,7 +3164,7 @@ mod tests {
         assert_eq!(postpone_release(Some("timeout"), &mut held, true, t0), None);
         assert_eq!(postpone_release(None, &mut held, true, t0 + POSTPONE_MAX - Duration::from_secs(1)), None);
         assert_eq!(postpone_release(None, &mut held, true, t0 + POSTPONE_MAX), Some("timeout"));
-        // SPECTATE_MAX and DEAD_IDLE_MAX do not count a cutscene: shifted by the frame delta
+        // The dead watchdog and the displayed spectate duration do not count a cutscene: shifted by the frame delta
         // they are not due after 10 minutes of frames inside one.
         let (mut spec, mut idle) = (t0, t0);
         let frame = Duration::from_millis(16);
@@ -3255,10 +3174,9 @@ mod tests {
             crate::cutscene::pause(&mut spec, frame);
             crate::cutscene::pause(&mut idle, frame);
         }
-        assert_eq!(spec_timeout(now.duration_since(spec)), None);
+        assert_eq!(now.duration_since(spec), Duration::ZERO);
         assert!(!dead_idle_due(now.duration_since(idle)));
         // ... and are due as before once it is over.
-        assert_eq!(spec_timeout(now.duration_since(spec) + SPECTATE_MAX), Some("timeout"));
         assert!(dead_idle_due(now.duration_since(idle) + DEAD_IDLE_MAX));
     }
 
@@ -3288,19 +3206,6 @@ mod tests {
         assert!(wait_overlay(true, "Kuro", false).contains("stays dark"));
         assert!(wait_overlay(true, "Kuro", false).contains("will revive"));
         assert!(wait_overlay(true, "Kuro", true).ends_with("[F8] wake at idol"));
-    }
-
-    #[test]
-    fn peer_here_holds_companions_on_resurrect_screen() {
-        let alive = Some(Snapshot { hp: 500, block: 2, ..Default::default() });
-        let zero = Some(Snapshot { hp: 0, block: 2, ..Default::default() });
-        let away = Some(Snapshot { hp: 500, block: 3, ..Default::default() });
-        assert!(peer_here(alive, Some(2), None));
-        assert!(peer_here(zero, Some(2), None), "first frame at 0 HP");
-        assert!(peer_here(zero, Some(2), Some(Duration::from_secs(2))), "choosing Resurrect");
-        assert!(!peer_here(zero, Some(2), Some(DEAD_AFTER)), "expired 0 HP fallback");
-        assert!(!peer_here(away, Some(2), None), "different map block");
-        assert!(!peer_here(None, Some(2), None), "hidden / disconnected");
     }
 
     #[test]

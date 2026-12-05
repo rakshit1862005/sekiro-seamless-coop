@@ -89,10 +89,9 @@ const RESOLVE_RVA: usize = 0x6C63F0;
 /// Areas >= 90 map to the global block (0x6C6090), already covered by 0.
 const AREAS: u32 = 90;
 const MAX_RECORD_BYTES: u64 = 1024;
-/// The client waits this long for the host's dump before warping anyway.
-const DUMP_WAIT: Duration = Duration::from_secs(15);
-/// The host waits this long for its own flags to be readable.
-const DUMP_HOST_WAIT: Duration = Duration::from_secs(10);
+/// A failed join ends the connection while the guest is still in their own world.
+const JOIN_DEADLINE: Duration = Duration::from_secs(90);
+const DUMP_RETRY: Duration = Duration::from_secs(1);
 /// MenuMan +0x20: 1 in the world, 0 on a loading screen (public SekiroTool
 /// fact, not verified on 1.06): logged at apply time only.
 const MENU_MAN: usize = 0x3D67408;
@@ -243,11 +242,10 @@ fn encode_phase(mask: u32) -> Vec<u8> {
 }
 
 fn decode_phase(d: &[u8]) -> Option<u32> {
-    <[u8; 4]>::try_from(d).ok().map(u32::from_le_bytes)
+    let mask = u32::from_le_bytes(d.try_into().ok()?);
+    (mask >> STORY_PHASE.len() == 0).then_some(mask)
 }
 
-/// Client: how long a received flag dump waits for the host's `BULK_PHASE`.
-const PHASE_WAIT: Duration = Duration::from_secs(3);
 /// How often the phase is compared (client repair, host change check).
 const PHASE_CHECK: Duration = Duration::from_secs(1);
 
@@ -309,6 +307,56 @@ struct FlagRecord {
     base: u32,
     bits: usize,
     size: usize,
+}
+
+#[derive(Debug, PartialEq)]
+struct Checkpoint {
+    flag_seq: u32,
+    records: Vec<(u32, Vec<u8>)>,
+}
+
+fn decode_checkpoint(data: &[u8]) -> Result<Checkpoint, &'static str> {
+    let invalid = "The host sent an invalid world snapshot. Check both builds and rejoin.";
+    match decode_flag_dump(data).ok_or(invalid)? {
+        (FLAG_DUMP_OK, flag_seq, records) if flag_seq <= VERSION_MASK => {
+            let mut seen = std::collections::HashSet::new();
+            for (base, bytes) in &records {
+                if *base >= 80_000_000 || base % 1000 != 0 || !is_shared_record_base(*base)
+                    || bytes.is_empty() || bytes.len() > MAX_RECORD_BYTES as usize || !seen.insert(base) {
+                    return Err(invalid);
+                }
+            }
+            Ok(Checkpoint { flag_seq, records })
+        }
+        (FLAG_DUMP_DISABLED, _, _) => Err("The host has world-on-join sync disabled. Enable it on the host and rejoin."),
+        (FLAG_DUMP_UNAVAILABLE, _, _) => Err("The host world is unavailable. Finish loading on the host and rejoin."),
+        _ => Err(invalid),
+    }
+}
+
+fn write_checkpoint_changes(
+    changes: &[(usize, &[u8], &[u8])],
+    mut write: impl FnMut(usize, &[u8]) -> bool,
+) -> Result<(), &'static str> {
+    for (i, &(address, _, next)) in changes.iter().enumerate() {
+        if !write(address, next) {
+            // A failed write may already have touched part of its own record.
+            let mut restored = true;
+            for &(previous, old, _) in &changes[..=i] {
+                restored &= write(previous, old);
+            }
+            return Err(if restored {
+                "The guest could not apply the host world. The previous records were restored. Reload and rejoin."
+            } else {
+                "The guest could not restore all world records. Reload the pre-join backup before rejoining."
+            });
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_fits(local: &[FlagRecord], incoming: &HashMap<u32, &[u8]>) -> bool {
+    !local.is_empty() && local.iter().filter(|r| incoming.get(&r.base).is_some_and(|b| b.len() == r.size)).count() == incoming.len()
 }
 
 fn resolve(fm: usize, id: u32) -> usize {
@@ -530,25 +578,23 @@ pub struct World {
     stats_at: Option<Instant>,
     // Join snapshot.
     is_client: bool,
+    require_checkpoint: bool,
     epoch_at: Option<Instant>,
-    /// Host: joiners whose join snapshot is still to be sent (since when).
-    dump_due: BTreeMap<PeerId, Instant>,
-    /// Client: the dump for this epoch was applied (or the host has none).
+    /// Host: joiners whose join snapshot is still to be sent.
+    dump_due: std::collections::BTreeSet<PeerId>,
+    dump_retry_at: Option<Instant>,
+    /// Client: the host checkpoint was successfully installed for this connection.
     dump_done: bool,
     /// Client: received, waiting for our flag manager.
-    pending_dump: Option<Vec<u8>>,
-    pending_dump_at: Option<Instant>,
+    pending_dump: Option<Checkpoint>,
+    checkpoint_seq: Option<u32>,
+    join_failed: bool,
     /// Client: the host's story phase mask (`BULK_PHASE`, kept current by its flags).
     host_phase: Option<u32>,
     /// Host: the mask last sent to the clients.
     phase_sent: Option<u32>,
     phase_check_at: Option<Instant>,
     phase_held: u32,
-    /// Client: the friend's flag changes of this epoch (latest per id).
-    /// Held while we wait for the dump, and re-applied after it (they are
-    /// newer than the host's snapshot).
-    epoch_flags: HashMap<u32, bool>,
-    hold_released: bool,
     /// Each player hears an NPC's introduction (npcintro.rs).
     intro: crate::npcintro::Intro,
     /// Dirty flags written in our own conversation: sent as `EV_TALK_FLAG`.
@@ -563,14 +609,12 @@ pub struct World {
 }
 
 impl World {
-    /// `in_world_for`: time since the player appeared after the last load. `peers`: this
-    /// frame's other players. The host is the flag sequencer (PLAN-MULTIPLAYER §2): a client
-    /// sends its flag changes to the host only and takes flags only from the host; the host
-    /// applies a client's change and re-sends it to the other clients as its own.
-    pub fn on_frame(&mut self, net: &mut Net, peers: &PeerSet, in_world_for: Duration) {
+    /// A guest enters the shared-world frame loop after installing its host checkpoint.
+    /// An established peer continues playing while another peer joins.
+    pub fn prepare_join(&mut self, net: &mut Net, peers: &PeerSet) -> bool {
         let now = Instant::now();
         let is_host = net.is_host();
-        DOWN_SLOTS.store(down_mask(self.peer_world.iter().map(|(id, p)| (id.slot(), p.down))), Ordering::Release);
+        DOWN_SLOTS.store(down_mask(peers.iter().map(|p| (p.id.slot(), self.peer_down(p.id) || p.snapshot.is_some_and(|s| s.spectating)))), Ordering::Release);
         // Sessions per peer link (P4 epochs): the host's `Net::epoch()` changes with every
         // client's join; only a join with nobody from before still linked is a new session.
         let links = if is_host {
@@ -586,10 +630,9 @@ impl World {
                 // A client joined the running session: its own join snapshot, its versions
                 // and boss state start over; nothing of the others' changes.
                 self.remote_version.retain(|(p, _), _| *p != id);
-                self.dump_due.insert(id, now);
+                self.dump_due.insert(id);
                 let p = self.peer_mut(id);
-                p.boss = None;
-                p.down = false;
+                *p = PeerWorld::default();
                 log::line(&format!(
                     "world: peer {} joined the running session ({} players): join snapshot for it only",
                     id.slot(),
@@ -606,18 +649,23 @@ impl World {
             self.relay_q.clear();
             self.host_sent.clear();
             self.talk_order.reset();
-            self.is_client = !is_host;
+            self.is_client = net.is_client();
+            self.require_checkpoint = self.is_client && tuning::world_on_join();
+            if self.require_checkpoint {
+                crate::dialog::game_notice("Joining co-op. Waiting for the host world.".into(), crate::dialog::Importance::Membership, 5);
+            }
             self.epoch_at = Some(now);
             self.last_host_idol_sent = None;
-            self.dump_due = if is_host { peers.iter().map(|p| (p.id, now)).collect() } else { BTreeMap::new() };
+            self.dump_due = if is_host { peers.iter().map(|p| p.id).collect() } else { Default::default() };
             self.dump_done = false;
+            self.checkpoint_seq = None;
             self.pending_dump = None;
-            self.pending_dump_at = None;
+            self.join_failed = false;
+            self.dump_retry_at = None;
             self.host_phase = None;
             self.phase_sent = None;
             self.phase_check_at = None;
-            self.epoch_flags.clear();
-            self.hold_released = false;
+            self.queued.clear();
             // The peers' fights and waits end with the session (their deaths and "back"
             // stay for the death sync, as before).
             for p in self.peer_world.values_mut() {
@@ -629,14 +677,29 @@ impl World {
             self.intro.reset();
             self.talk_tagged.clear();
         }
-        // Our conversation state (npcintro.rs); blocks whose NPC we just heard ourselves.
-        let releases = self.intro.frame(now);
-        if !self.dump_due.is_empty() {
-            self.host_dump(net, now);
+        self.dump_due.retain(|id| peers.by_id(*id).is_some());
+        if !self.dump_due.is_empty() && self.dump_retry_at.is_none_or(|t| now >= t) {
+            self.dump_retry_at = Some(now + DUMP_RETRY);
+            self.host_dump(net);
         }
         if self.is_client {
+            let waiting = self.waiting_for_dump();
             self.client_dump(net, now);
+            if waiting {
+                // Ignore the guest's own pre-join scripts and checkpoint writes, including
+                // the frame that installs the checkpoint. Subsequent changes can replicate.
+                self.ring_seen = Some(hook::flag_ring_count());
+                self.shadow = None;
+                self.diff_due = None;
+            }
         }
+        !self.waiting_for_dump() && !self.join_failed
+    }
+
+    pub fn on_frame(&mut self, net: &mut Net, peers: &PeerSet, in_world_for: Duration) {
+        let now = Instant::now();
+        let is_host = net.is_host();
+        let releases = self.intro.frame(now);
         let settled = in_world_for >= SETTLE_AFTER_LOAD;
         self.phase_check(net, peers, now, is_host, settled);
         let lost_before = self.lost;
@@ -788,8 +851,8 @@ impl World {
                 self.own_rest_now = true;
                 // Rest = reset for both (restsync.rs): our enemies just respawned.
                 crate::restsync::note(crate::restsync::Kind::Own, rest);
-                // A rest while we wait / are dead and releasing ends the wait too.
-                crate::bossrules::rest_while_dead();
+                // Consume rest requests during a boss wait without ending it.
+                crate::bossrules::rest_while_dead(committed == 1);
             }
         }
         self.last_rest = rest;
@@ -838,7 +901,7 @@ impl World {
                         }
                         continue;
                     }
-                    if self.remote_version.get(&(from, id)).is_some_and(|&v| !newer(ver, v)) {
+                    if !self.accepts_flag(from, id, ver) {
                         continue; // an older value arrived late
                     }
                     self.remote_version.insert((from, id), ver);
@@ -877,20 +940,14 @@ impl World {
                         self.relay_q.insert(id, r);
                         self.dirty.remove(&id);
                     }
-                    if self.is_client {
-                        self.epoch_flags.insert(id, on);
-                    }
-                    // Newer than the host's dump: wait for it, else the
-                    // dump's raw copy would undo this change.
                     // Boss start gate (bossgate.rs): far from the friend's fight, its
                     // map / talk flags wait there and are applied (or dropped) later.
                     // NPC introductions (npcintro.rs): the friend's talk flags of an NPC we
                     // never met wait until we talk to it ourselves.
                     let intro_held = kind == crate::npcintro::EV_TALK_FLAG
-                        && !self.waiting_for_dump(now)
                         && should_sync(id)
                         && flag_man().is_some_and(|fm| self.intro.friend_talk(id, on, fm));
-                    if !intro_held && !self.waiting_for_dump(now) && !crate::bossgate::hold_friend_flag(origin, id, on) {
+                    if !intro_held && !crate::bossgate::hold_friend_flag(origin, id, on) {
                         self.apply_flag(id, on);
                     }
                 }
@@ -931,7 +988,6 @@ impl World {
                         }
                         3 => {
                             self.peer_mut(from).boss = None;
-                            crate::bossrules::peer_out(from, "boss gauge gone");
                         }
                         _ => {}
                     }
@@ -978,16 +1034,19 @@ impl World {
                     }
                 }
                 EV_WIPE => {
-                    if is_host {
-                        for p in peers.iter().map(|p| p.id).filter(|&p| p != from) {
-                            net.send_event_to(Dest::Peer(p), EV_WIPE, a, b);
-                        }
-                    }
                     if a > 0 {
                         crate::persist::clear_boss_encounter(a, "peer boss wipe");
                     } else {
-                        self.note_wipe(peers);
                         let player_dead = game::player().and_then(|p| p.hp()).is_some_and(|hp| hp <= 0);
+                        let down = crate::persist::our_currently_dead(player_dead, committed, crate::bossrules::spectating());
+                        let returned = !player_dead && self.own_death_at.is_some_and(|t|
+                            t.elapsed() >= in_world_for && in_world_for < Duration::from_secs(10));
+                        if !down && !returned {
+                            log::line("world: ignored a wipe notice outside our own committed death or its reload");
+                            continue;
+                        }
+                        crate::bossrules::spectate_release("party wipe");
+                        self.note_wipe(peers);
                         let restored_before_wipe = crate::persist::note_wipe_remote("peer wipe", player_dead, peers);
                         if !player_dead && !game::remnant() && should_respawn_on_peer_wipe(restored_before_wipe, in_world_for) {
                             let ok = respawn_all_wipe("peer EV_WIPE");
@@ -1000,7 +1059,7 @@ impl World {
                 _ => log::line(&format!("world: unknown event {kind} ({a}, {b})")),
             }
         }
-        DOWN_SLOTS.store(down_mask(self.peer_world.iter().map(|(id, p)| (id.slot(), p.down))), Ordering::Release);
+        DOWN_SLOTS.store(down_mask(peers.iter().map(|p| (p.id.slot(), self.peer_down(p.id) || p.snapshot.is_some_and(|s| s.spectating)))), Ordering::Release);
 
         // NPC talk lock (talklock.rs): follow our conversation, send / refresh / end our lock.
         crate::talklock::tick(net, peers, now);
@@ -1152,12 +1211,11 @@ impl World {
         }
         // A rest ends the resting peer's boss fight, whatever we do with it.
         self.peer_mut(from).boss = None;
-        // Boss rules (SPEC-BOSS-RULES §3.1). Waiting on the death screen: wake up at the
-        // idol (the reload also resets the arena, like the rest).
+        // A remote rest has no effect on a spectator or a living fighter in the default configuration.
         // Also dead and not waiting (releasing, no death screen): a mailbox rest does
         // nothing for a dead player, so the reload is forced instead (bossrules.rs).
-        if crate::bossrules::rest_while_dead() {
-            log::line(&format!("world: peer {} rested at idol {idol} while we are dead / waiting on the death screen: waking up (any peer's rest releases)", from.slot()));
+        if crate::bossrules::rest_while_dead(self.last_committed == 1) {
+            log::line(&format!("world: peer {} rested at idol {idol} while we are down: skipping the mirrored rest", from.slot()));
             return;
         }
         // Alive in a boss fight: the mailboxes below would reset the arena under us
@@ -1168,6 +1226,10 @@ impl World {
         {
             log::line(&format!("world: friend rested at idol {idol} while we are in a boss fight: sending us to our idol"));
             crate::bossrules::request_expel();
+            return;
+        }
+        if game::boss_state().is_some() {
+            log::line("world: skipped a remote rest during the local boss fight");
             return;
         }
         if here != block {
@@ -1311,68 +1373,45 @@ impl World {
     }
 
     /// Client: the friend's flag changes are held back (dump on its way).
-    fn waiting_for_dump(&self, now: Instant) -> bool {
-        self.is_client
-            && tuning::world_on_join()
-            && !self.dump_done
-            && self.epoch_at.is_some_and(|t| now.duration_since(t) < DUMP_WAIT)
+    fn accepts_flag(&self, from: PeerId, id: u32, version: u32) -> bool {
+        let previous = self.remote_version.get(&(from, id)).copied()
+            .or_else(|| if from.is_host() { self.checkpoint_seq } else { None });
+        previous.is_none_or(|seq| newer(version, seq))
     }
 
-    /// Client: the join warp must wait (the host's world state is not in
-    /// yet, at most DUMP_WAIT after the connection).
-    pub fn join_hold(&self, epoch: u64) -> bool {
-        self.epoch == epoch && self.waiting_for_dump(Instant::now())
+    fn waiting_for_dump(&self) -> bool {
+        self.require_checkpoint && !self.dump_done
     }
 
-    /// Host: dump the shared records once per joiner's connection, to that joiner only (a
-    /// client already in the session must never get one: it would zero its records).
-    fn host_dump(&mut self, net: &mut Net, now: Instant) {
+    /// Queue each joiner's checkpoint independently. Reading can be delayed by a load.
+    fn host_dump(&mut self, net: &mut Net) {
         if !tuning::world_on_join() {
+            let status = encode_flag_dump(FLAG_DUMP_DISABLED, 0, &[]);
             let idol = game::last_idol();
-            for id in std::mem::take(&mut self.dump_due).into_keys() {
-                if idol > 0 {
-                    net.send_event_to(Dest::Peer(id), EV_HOST_IDOL, idol, 0);
-                }
-                net.send_bulk_to(Dest::Peer(id), BULK_FLAGS, &encode_flag_dump(FLAG_DUMP_DISABLED, &[]));
-                log::line(&format!("world: join snapshot off here, told peer {} not to wait", id.slot()));
-            }
-            if idol > 0 {
-                self.last_host_idol_sent = Some(idol);
-            }
+            self.dump_due.retain(|id| {
+                if idol > 0 { net.send_event_to(Dest::Peer(*id), EV_HOST_IDOL, idol, 0); }
+                !net.send_bulk_to(Dest::Peer(*id), BULK_FLAGS, &status)
+            });
             return;
         }
-        let Some(fm) = flag_man() else {
-            // Loading, or in a Remnant memory (bank 1): try again next frame.
-            let late: Vec<PeerId> =
-                self.dump_due.iter().filter(|(_, t)| now.duration_since(**t) >= DUMP_HOST_WAIT).map(|(id, _)| *id).collect();
-            let idol = game::last_idol();
-            for id in late {
-                self.dump_due.remove(&id);
-                if idol > 0 {
-                    net.send_event_to(Dest::Peer(id), EV_HOST_IDOL, idol, 0);
-                }
-                net.send_bulk_to(Dest::Peer(id), BULK_FLAGS, &encode_flag_dump(FLAG_DUMP_UNAVAILABLE, &[]));
-                log::line(&format!("world: our flags are not readable (Remnant or loading), no join snapshot for peer {}", id.slot()));
-            }
-            return;
-        };
-        let due: Vec<PeerId> = std::mem::take(&mut self.dump_due).into_keys().collect();
+        let Some(fm) = flag_man() else { return };
         let t0 = Instant::now();
         let all = shared_records(fm);
+        if all.is_empty() { return; }
         let mut out = Vec::new();
         let mut raw_bytes = 0;
         for r in &all {
             let mut b = vec![0u8; r.size];
             if !game::read_bytes(r.bits, &mut b) {
-                continue;
+                return;
             }
             raw_bytes += b.len();
             if b.iter().any(|&x| x != 0) {
                 out.push((r.base, b));
             }
         }
-        let data = encode_flag_dump(FLAG_DUMP_OK, &out);
-        let mut ok = true;
+        let data = encode_flag_dump(FLAG_DUMP_OK, self.version, &out);
+        let due: Vec<_> = self.dump_due.iter().copied().collect();
         // The story phase (group 0, k = 8: not in the records above), right after them.
         let phase = phase_mask(|id| get_flag(fm, id));
         self.phase_sent = Some(phase);
@@ -1382,15 +1421,18 @@ impl World {
             // host at the temple, joiner warped to the Outskirts idol first, then teleported back).
             // Send EV_HOST_IDOL before BULK_FLAGS so the joiner's warp decision sees it immediately.
             net.send_event_to(Dest::Peer(id), EV_HOST_IDOL, idol, 0);
-            ok &= net.send_bulk_to(Dest::Peer(id), BULK_FLAGS, &data);
-            ok &= net.send_bulk_to(Dest::Peer(id), BULK_PHASE, &encode_phase(phase));
+            if net.send_bulk_to(Dest::Peer(id), BULK_FLAGS, &data)
+                && net.send_bulk_to(Dest::Peer(id), BULK_PHASE, &encode_phase(phase)) {
+                self.dump_due.remove(&id);
+            }
         }
         if idol > 0 {
             self.last_host_idol_sent = Some(idol);
         }
         log::line(&format!(
-            "world: join snapshot sent to peer(s) {:?} (ok = {ok}), story phase {}: {} shared records ({raw_bytes} B), {} non-zero, {} B on the wire, {:.1} ms; classes {}",
+            "world: join snapshot for peer(s) {:?} ({} still pending), story phase {}: {} shared records ({raw_bytes} B), {} non-zero, {} B on the wire, {:.1} ms; classes {}",
             due.iter().map(|p| p.slot()).collect::<Vec<_>>(),
+            self.dump_due.len(),
             phase_names(phase),
             all.len(),
             out.len(),
@@ -1400,18 +1442,21 @@ impl World {
         ));
     }
 
-    /// Client: take the host's dump when it arrives, apply it when our flags
-    /// are ready; release the held flag changes after it (or the timeout).
+    fn reject_join(&mut self, why: &str) {
+        self.join_failed = true;
+        self.pending_dump = None;
+        log::line(&format!("world: join cancelled: {why}"));
+        crate::dialog::game_notice(format!("Co-op join cancelled. {why}"), crate::dialog::Importance::Membership, 12);
+        crate::net::set_intent(crate::net::Intent::Solo);
+    }
+
     fn client_dump(&mut self, net: &mut Net, now: Instant) {
-        // From the host only (P4: every joiner gets its own; nobody else sends one).
-        while let Some((from, d)) = net.take_bulk_from(BULK_FLAGS) {
-            if !from.is_host() {
-                log::line(&format!("world: a join snapshot from peer {} ignored (the host's only)", from.slot()));
-            } else if tuning::world_on_join() {
-                self.pending_dump = Some(d);
-                self.pending_dump_at = Some(now);
-            } else {
-                log::line("world: host's join snapshot ignored (option off here)");
+        if self.join_failed { return; }
+        while let Some((from, data)) = net.take_bulk_from(BULK_FLAGS) {
+            if !from.is_host() || !self.waiting_for_dump() { continue; }
+            match decode_checkpoint(&data) {
+                Ok(records) => self.pending_dump = Some(records),
+                Err(why) => { self.reject_join(why); return; }
             }
         }
         while let Some((from, d)) = net.take_bulk_from(BULK_PHASE) {
@@ -1422,47 +1467,46 @@ impl World {
                     self.phase_check_at = None;
                 }
                 Some(_) => log::line(&format!("world: a story phase from peer {} ignored (the host's only)", from.slot())),
+                None if from.is_host() && self.waiting_for_dump() => {
+                    self.reject_join("The host sent an unreadable story phase. Check both builds and rejoin.");
+                    return;
+                }
                 None => log::line(&format!("world: story phase bulk unreadable ({} B), ignored", d.len())),
             }
         }
-        // The dump waits briefly for the phase that follows it (applied in the same frame, before
-        // the join warp); a dump without records (status != OK) has none.
-        let hold_for_phase = self.host_phase.is_none()
-            && self.pending_dump_at.is_some_and(|t| now.duration_since(t) < PHASE_WAIT)
-            && self.pending_dump.as_deref().and_then(decode_flag_dump).is_some_and(|(status, _)| status == FLAG_DUMP_OK);
-        if !hold_for_phase
-            && let Some(fm) = flag_man()
-            && let Some(d) = self.pending_dump.take()
-        {
-            let late = self.dump_done || self.epoch_at.is_none_or(|t| now.duration_since(t) >= DUMP_WAIT);
-            match decode_flag_dump(&d) {
-                Some((FLAG_DUMP_OK, recs)) => self.apply_dump(fm, &recs, late),
-                Some((status, _)) => log::line(&format!("world: host sent no join snapshot (status {status})")),
-                None => log::line(&format!("world: join snapshot unreadable ({} B), ignored", d.len())),
-            }
-            self.dump_done = true;
-            // The friend's changes since the connection are newer than the
-            // snapshot: apply them now (after a late dump: again).
-            let held: Vec<(u32, bool)> = self.epoch_flags.iter().map(|(&k, &v)| (k, v)).collect();
-            if !held.is_empty() {
-                log::line(&format!("world: applying {} flag changes received since the connection", held.len()));
-            }
-            for (id, on) in held {
-                self.apply_flag(id, on);
-            }
-            self.hold_released = true;
+        let result = self.advance_checkpoint(now, net.join_events_lost(), |world, records| {
+            let Some(fm) = flag_man() else { return Ok(false) };
+            if item_flags().is_none() { return Ok(false); }
+            world.apply_dump(fm, records)?;
+            Ok(true)
+        });
+        if let Err(why) = result {
+            self.reject_join(why);
         }
-        // Timed out: stop holding the friend's changes.
-        if !self.hold_released && self.is_client && !self.waiting_for_dump(now) && self.epoch_at.is_some() {
-            self.hold_released = true;
-            if tuning::world_on_join() && !self.dump_done {
-                log::line("world: no join snapshot from the host in time, joining with our own flags");
-            }
-            let held: Vec<(u32, bool)> = self.epoch_flags.iter().map(|(&k, &v)| (k, v)).collect();
-            for (id, on) in held {
-                self.apply_flag(id, on);
-            }
+    }
+
+    fn advance_checkpoint(
+        &mut self,
+        now: Instant,
+        events_lost: bool,
+        install: impl FnOnce(&mut Self, &[(u32, Vec<u8>)]) -> Result<bool, &'static str>,
+    ) -> Result<(), &'static str> {
+        if !self.waiting_for_dump() { return Ok(()); }
+        if events_lost {
+            return Err("Too many world changes arrived during loading. Rejoin when the host is settled.");
         }
+        if self.host_phase.is_some() && let Some(checkpoint) = self.pending_dump.take() {
+            if install(self, &checkpoint.records)? {
+                self.checkpoint_seq = Some(checkpoint.flag_seq);
+                self.dump_done = true;
+                return Ok(());
+            }
+            self.pending_dump = Some(checkpoint);
+        }
+        if self.epoch_at.is_some_and(|t| now.duration_since(t) >= JOIN_DEADLINE) {
+            return Err("The host world was not ready in time. Finish loading on both PCs and rejoin.");
+        }
+        Ok(())
     }
 
     /// Writes all story phase flags from `mask` in this frame (SetEventFlag, on and off).
@@ -1524,43 +1568,35 @@ impl World {
         }
     }
 
-    /// Raw copy: zero every shared record of ours, then the host's bytes.
-    fn apply_dump(&mut self, fm: usize, recs: &[(u32, Vec<u8>)], late: bool) {
+    /// Copy host records, clearing local shared records omitted from the sparse dump.
+    fn apply_dump(&mut self, fm: usize, recs: &[(u32, Vec<u8>)]) -> Result<(), &'static str> {
         let t0 = Instant::now();
-        // Own world (ownworld.rs): back up our own shared records before they are zeroed
-        // (only the first snapshot of a session; later ones fold the progress so far).
-        crate::ownworld::before_join_snapshot(fm);
-        let keep = self.own_death_flags(fm);
         let mine = shared_records(fm);
-        // Our item / skill flags in every record that is zeroed below, not only in the
-        // host's non-zero ones (a record the host never touched is zeroed too).
-        let keep_items = self.own_item_flags(fm, recs.iter().map(|(b, _)| *b).chain(mine.iter().map(|r| r.base)));
-        let mut zeroed = 0;
-        for r in &mine {
-            if crate::game::write_bytes(r.bits, &vec![0u8; r.size]) {
-                zeroed += r.size;
-            }
+        let incoming: HashMap<_, _> = recs.iter().map(|(base, bytes)| (*base, bytes.as_slice())).collect();
+        if !checkpoint_fits(&mine, &incoming) {
+            return Err("The host and guest world records do not match. Check both builds and rejoin.");
         }
-        let (mut copied, mut bytes, mut missing) = (0, 0, 0);
-        for (base_id, b) in recs {
-            // Same (group, area, block, k) on our side: block indices come
-            // from static map data, so they match between machines [I].
-            let g = base_id / 10_000_000 % 10;
-            let rec = resolve(fm, *base_id);
-            let Some(r) = (rec >= 0x10000).then(|| record_at(fm, g, rec, *base_id)).flatten() else {
-                missing += 1;
-                continue;
-            };
-            if !is_shared_record_base(*base_id) {
-                missing += 1;
-                continue;
+        // Stage the old records before the first write, including records absent (zero)
+        // on the host. On a failed write, restore every record touched in this attempt.
+        let mut original = Vec::with_capacity(mine.len());
+        for record in &mine {
+            let mut old = vec![0; record.size];
+            if !game::read_bytes(record.bits, &mut old) {
+                return Err("The guest world could not be read. Finish loading and rejoin.");
             }
-            let n = r.size.min(b.len());
-            if crate::game::write_bytes(r.bits, &b[..n]) {
-                copied += 1;
-                bytes += n;
-            }
+            original.push((record.base, old));
         }
+        if !crate::ownworld::before_join_snapshot(fm, &original) {
+            return Err("Could not back up your co-op world. Check the save folder and disk space before rejoining.");
+        }
+        let keep = self.own_death_flags(fm);
+        let keep_items = self.own_item_flags(fm, mine.iter().map(|r| r.base));
+        let zeros = [0u8; MAX_RECORD_BYTES as usize];
+        let changes: Vec<_> = mine.iter().zip(&original).filter_map(|(record, (_, old))| {
+            let next = incoming.get(&record.base).copied().unwrap_or(&zeros[..record.size]);
+            (next != old).then_some((record.bits, old.as_slice(), next))
+        }).collect();
+        write_checkpoint_changes(&changes, game::write_bytes)?;
         self.restore_death_flags(fm, &keep);
         self.restore_death_flags(fm, &keep_items);
         if !keep_items.is_empty() {
@@ -1581,13 +1617,12 @@ impl World {
         crate::idols::request_reconcile();
         let menu = read_ptr(base() + MENU_MAN).and_then(|m| read::<u8>(m + MENU_IN_WORLD));
         log::line(&format!(
-            "world: join snapshot applied{}: zeroed {} of our shared records ({zeroed} B), copied {copied} of {} host records ({bytes} B), {missing} not resolvable here, {:.1} ms, MenuMan+0x20 = {menu:?}; classes {}",
-            if late { " LATE (after the join warp; takes effect on the next load)" } else { "" },
-            mine.len(),
-            recs.len(),
+            "world: join snapshot applied: {} local records, {} host records, {} changed, {:.1} ms, MenuMan+0x20 = {menu:?}; classes {}",
+            mine.len(), recs.len(), changes.len(),
             t0.elapsed().as_secs_f32() * 1000.0,
             class_summary(recs.iter().map(|(b, _)| *b))
         ));
+        Ok(())
     }
 }
 
@@ -1974,6 +2009,79 @@ mod peer_tests {
     use crate::peers::PeerFrame;
 
     #[test]
+    fn slow_guest_waits_for_records_phase_and_local_readiness_then_installs_once() {
+        let start = Instant::now();
+        let mut world = World { require_checkpoint: true, epoch_at: Some(start), ..Default::default() };
+        let late = start + Duration::from_secs(25);
+        world.advance_checkpoint(late, false, |_, _| panic!("no checkpoint yet")).unwrap();
+        assert!(world.waiting_for_dump());
+        let data = [(1000, vec![4])];
+        world.pending_dump = Some(decode_checkpoint(&encode_flag_dump(FLAG_DUMP_OK, 42, &data)).unwrap());
+        world.advance_checkpoint(late, false, |_, _| panic!("no host phase yet")).unwrap();
+        world.host_phase = Some(0);
+        world.advance_checkpoint(late, false, |_, _| Ok(false)).unwrap();
+        assert!(world.waiting_for_dump());
+        world.advance_checkpoint(late, false, |_, records| { assert_eq!(records, &data); Ok(true) }).unwrap();
+        assert!(!world.waiting_for_dump());
+        assert!(!world.accepts_flag(PeerId::HOST, 1001, 41));
+        assert!(!world.accepts_flag(PeerId::HOST, 1001, 42));
+        assert!(world.accepts_flag(PeerId::HOST, 1001, 43));
+        world.advance_checkpoint(late, false, |_, _| panic!("already admitted")).unwrap();
+    }
+
+    #[test]
+    fn timeout_lost_events_and_failed_backup_keep_guest_out() {
+        let start = Instant::now();
+        let mut world = World { require_checkpoint: true, epoch_at: Some(start), ..Default::default() };
+        assert!(world.advance_checkpoint(start + JOIN_DEADLINE, false, |_, _| panic!()).is_err());
+        world.host_phase = Some(0);
+        world.pending_dump = Some(Checkpoint { flag_seq: 0, records: vec![] });
+        assert!(world.advance_checkpoint(start, true, |_, _| panic!("missing events")).is_err());
+        assert_eq!(world.advance_checkpoint(start, false, |_, _| Err("backup failed")), Err("backup failed"));
+        assert!(world.waiting_for_dump());
+        let mut solo = World::default();
+        assert!(solo.advance_checkpoint(start + JOIN_DEADLINE, true, |_, _| panic!("no guest")).is_ok());
+    }
+
+    #[test]
+    fn invalid_or_unavailable_snapshots_never_authorize_a_world_reset() {
+        for status in [FLAG_DUMP_DISABLED, FLAG_DUMP_UNAVAILABLE, 57] {
+            assert!(decode_checkpoint(&encode_flag_dump(status, 0, &[])).is_err());
+        }
+        assert!(decode_checkpoint(b"FLGD").is_err());
+        for bad in [
+            vec![(1000, vec![])], vec![(1001, vec![1])], vec![(3000, vec![1])],
+            vec![(1000, vec![1]), (1000, vec![2])], vec![(1000, vec![0; 1025])],
+        ] {
+            assert!(decode_checkpoint(&encode_flag_dump(FLAG_DUMP_OK, 0, &bad)).is_err());
+        }
+        assert_eq!(decode_checkpoint(&encode_flag_dump(FLAG_DUMP_OK, 0, &[])), Ok(Checkpoint { flag_seq: 0, records: vec![] }));
+    }
+
+    #[test]
+    fn failed_checkpoint_write_restores_even_a_partially_written_record() {
+        let changes: &[(usize, &[u8], &[u8])] = &[(0, &[1], &[9]), (1, &[2], &[8]), (2, &[3], &[7])];
+        let mut values = [1, 2, 3];
+        assert!(write_checkpoint_changes(changes, |i, data| {
+            values[i] = data[0];
+            data != [8]
+        }).is_err());
+        assert_eq!(values, [1, 2, 3]);
+        assert!(write_checkpoint_changes(changes, |i, data| { values[i] = data[0]; true }).is_ok());
+        assert_eq!(values, [9, 8, 7]);
+    }
+
+    #[test]
+    fn incompatible_record_layout_is_rejected_before_writes() {
+        let layout = [FlagRecord { base: 1000, bits: 0, size: 2 }, FlagRecord { base: 0, bits: 0, size: 1 }];
+        let good = HashMap::from([(1000, &[5, 2][..])]);
+        assert!(checkpoint_fits(&layout, &good));
+        assert!(!checkpoint_fits(&[], &HashMap::new()));
+        assert!(!checkpoint_fits(&layout, &HashMap::from([(1000, &[1][..])])));
+        assert!(!checkpoint_fits(&layout, &HashMap::from([(9000, &[1][..])])));
+    }
+
+    #[test]
     fn per_peer_state_reads() {
         let mut w = World::default();
         assert_eq!(w.peer_death_at(PeerId(1)), None);
@@ -2177,6 +2285,7 @@ mod diff_tests {
         assert_eq!(phase_names(0), "none");
         assert_eq!(phase_mask(|id| id == 6911), CHARM_BIT);
         assert_eq!(decode_phase(&[1, 2, 3]), None);
+        assert_eq!(decode_phase(&encode_phase(1 << STORY_PHASE.len())), None);
     }
 
     #[test]

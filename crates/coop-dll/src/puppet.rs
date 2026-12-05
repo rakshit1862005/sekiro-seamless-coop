@@ -64,6 +64,9 @@ impl Key {
 
 #[derive(Default)]
 pub struct Puppet {
+    pack_rehearsal_key: Key,
+    pack_rehearsal_until: Option<std::time::Instant>,
+    pack_regroup: crate::wolf_pack::Regroup,
     f9: Key,
     f11: Key,
     pad_f11_was_down: bool,
@@ -176,6 +179,14 @@ impl Puppet {
     /// Host-driven (NetAI) enemies are only forgotten here, never written
     /// back: their objects die with the world (enemies.rs `reset`).
     fn invalidate_world(&mut self, why: &str) {
+        if settings::wolf_test() {
+            crate::wolf_pack::refill();
+            crate::wolf_pack::set_staged(false);
+            crate::wolf_pack::set_host_down(false);
+            self.pack_regroup = Default::default();
+            self.pack_rehearsal_until = None;
+            if let Some(Some(n)) = self.net.as_mut() { n.clear_pack_stream(); }
+        }
         hook::clear_all_targets();
         if self.spawned.take().is_some() {
             log::line(&format!("spawn: {why}, spawned puppet forgotten"));
@@ -461,6 +472,40 @@ impl Puppet {
         }
         let net = self.net.get_or_insert_with(net::Net::from_config);
         if let Some(n) = net {
+            if settings::wolf_test() {
+                let now = std::time::Instant::now();
+                let loaded = player_now.is_some() && !game::load_pending();
+                let actual = loaded && crate::cutscene::active();
+                let vitality = player_now.and_then(Chr::hp);
+                let down = vitality.is_some_and(|v| v <= 0);
+                if crate::wolf_pack::set_host_down(down) {
+                    n.clear_pack_stream();
+                    if down {
+                        let max = player_now.and_then(Chr::max_hp).unwrap_or(0);
+                        let alive = self.native.remotes().filter(|(id, _)| crate::wolf_pack::hp(*id, max) > 0).count();
+                        log::line(&format!("wolf pack: host down with {alive} living Wolves; Sekiro controls resurrection and reload"));
+                    } else if vitality.is_some_and(|v| v > 0) {
+                        log::line("wolf pack: host alive, replay resumed");
+                    }
+                }
+                if let Some(why) = self.pack_regroup.update(now, game::current_block(),
+                    if loaded { game::event_flag(11120801) } else { None },
+                    actual, loaded && vitality.is_some_and(|v| v > 0)) {
+                    crate::wolf_pack::refill();
+                    n.clear_pack_stream();
+                    log::line(&format!("wolf pack: regrouped at full health ({why})"));
+                }
+                if self.pack_rehearsal_key.pressed(0x73) && loaded && !crate::cutscene::active()
+                    && !down && crate::spectate_input::game_focused() && unsafe { GetAsyncKeyState(0x12) } >= 0 {
+                    self.pack_rehearsal_until = Some(now + std::time::Duration::from_secs(8));
+                    log::line("wolf pack: eight-second staging rehearsal");
+                }
+                let shot = loaded && (actual || self.pack_rehearsal_until.is_some_and(|t| now < t));
+                if crate::wolf_pack::set_staged(shot) {
+                    n.clear_pack_stream();
+                    log::line(&format!("wolf pack: staging {shot}, actual cutscene {actual}, {} native Wolves", self.native.remotes().count()));
+                }
+            }
             crash::breadcrumb("net frame");
             let anim = player_now.and_then(|p| self.probe.current(p)).unwrap_or(0);
             n.on_frame(player_now, anim, &mut self.motion);
@@ -572,6 +617,12 @@ impl Puppet {
         let native_friend = self.native.net_remote();
         // The frame's PeerSet: after net.on_frame and the native remote, before every module.
         self.build_peers(true);
+        if let Some(Some(net)) = self.net.as_mut()
+            && net.connected()
+            && !self.world.prepare_join(net, &self.peers)
+        {
+            return;
+        }
         // Cutscene edges, the peers' cutscenes for the waits (cutscene.rs), the re-placement.
         self.cutscene.tick(crate::cutscene::Frame { player, peers: &self.peers, here });
 
@@ -606,6 +657,7 @@ impl Puppet {
         let linked = matches!(self.net.as_ref(), Some(Some(n)) if n.connected());
         if !hands_off {
             let own_rest = std::mem::take(&mut self.world.own_rest_now);
+            if own_rest && settings::wolf_test() { crate::wolf_pack::refill(); }
             self.debuff.on_frame(
                 // The host's death_debuffs wins on a client (ScaleCfg 10th byte, v8.31a).
                 self.scale_remote
@@ -823,7 +875,7 @@ impl Puppet {
         // Boss rules: announcements, the death-screen wait, the friend's-rest expulsion,
         // rewards. An expulsion starts an idol warp: let go like after a join warp.
         crash::breadcrumb("boss rules");
-        let boss_warped = self.boss.on_frame(bossrules::Frame {
+        let boss_warped = !settings::wolf_test() && self.boss.on_frame(bossrules::Frame {
             net: self.net.as_mut().and_then(Option::as_mut),
             world: &mut self.world,
             peers: &self.peers,
@@ -888,6 +940,12 @@ impl Puppet {
         let wants = self.native.wants_for(&self.peers, here, in_world_since.elapsed(), connected);
         self.native.ensure_peers(player, &wants);
         self.native.tick(player, in_world_since.elapsed());
+        if settings::wolf_test() && !crate::wolf_pack::staged() && let Some(max) = player.max_hp().filter(|m| *m > 0) {
+            for (id, chr) in self.native.remotes() {
+                let hp = crate::wolf_pack::hp(id, max);
+                if chr.hp().is_some_and(|current| current != hp) { chr.set_hp(hp); }
+            }
+        }
         let native_chr = friend_id.and_then(|id| self.native.remote_of(id));
         // The set's native remotes as they are now (created / removed just above).
         self.refresh_peer_natives();
@@ -907,7 +965,7 @@ impl Puppet {
         // The ghost is the fallback for at most one peer, the friend (`peers.first()`, whose
         // snapshots `Net::remote()` reads): only while no native remote stands for it and
         // the native path is off or failing for it.
-        let ghost_allowed = native_chr.is_none()
+        let ghost_allowed = !crate::settings::wolf_test() && native_chr.is_none()
             && (!crate::tuning::native_remote()
                 || friend_id.is_some_and(|id| self.native.failing_for(id))
                 || self.native.has_test());
@@ -952,17 +1010,15 @@ impl Puppet {
             None => remote,
         };
         if let (Some(r), Some(Some(n))) = (join_target, self.net.as_ref())
+            && n.connected()
             && in_world_since.elapsed().as_secs_f32() > 1.0
         {
             crash::breadcrumb("join");
-            // The join warp waits for the host's flag dump (world.rs), so the
-            // reload builds the map from the host's world state.
-            let hold = self.world.join_hold(n.epoch());
             let loaded_within = |secs| host_frame.map_or_else(|| n.friend_loaded_recently(secs), |h| h.loaded_recently(secs));
             let host_loaded = loaded_within(10);
             // A boss fell while we were dead: has the friend had a loading screen since (its post-boss warp)?
             let boss_warp = crate::join::boss_fell_while_dead_secs().is_some_and(loaded_within);
-            let warped = self.join.on_frame(player, n.epoch(), &r, n.is_client(), host_loaded, in_world_since.elapsed(), hold, boss_warp);
+            let warped = self.join.on_frame(player, n.epoch(), &r, n.is_client(), host_loaded, in_world_since.elapsed(), boss_warp);
             if let Some(idol) = self.join.take_rest_request() {
                 self.world.silent_rest(idol);
             }
@@ -1452,7 +1508,6 @@ fn death_sync(
     player: game::Chr,
     in_world_since: std::time::Instant,
 ) {
-    let wipe_window = std::time::Duration::from_secs(90);
     // Death = automatic rest for the player only (no idol mailboxes: enemies stay as they are).
     // Co-op only (this runs while connected); before the host branch clears own_death_at.
     world.death_refill(in_world_since, crate::tuning::death_restore_delay_s() as u64);
@@ -1470,27 +1525,8 @@ fn death_sync(
                 log::line("death: a rest since our death reset the world for everyone: no restore");
                 return;
             }
-            let dead: Vec<bool> = peers
-                .iter()
-                .map(|p| {
-                    peer_dead_for_wipe(
-                        world.peer_death_at(p.id).map(|f| f.elapsed()),
-                        // It died in a boss fight and waits on its death screen for us.
-                        world.peer_down(p.id),
-                        wipe_window,
-                    )
-                })
-                .collect();
-            if all_dead(&dead) {
-                // No boss record from anybody may come back after a wipe (live 2026-10-24: the
-                // friend's old Genichiro record was restored 2 s after "no restore").
-                crate::persist::note_wipe_loaded("death_sync", peers);
-                n.send_event(crate::world::EV_WIPE, 0, 0);
-                let respawned = crate::world::respawn_all_wipe("death_sync");
-                log::line(&format!(
-                    "death: {} died (wipe): no restore, fresh world for everyone (respawned={respawned})",
-                    if dead.len() > 1 { "every player" } else { "both" }
-                ));
+            if crate::persist::wipe_since(t) {
+                log::line("death: the party wipe was confirmed before this return; keeping the fresh world");
             } else {
                 n.send_event(crate::world::EV_BACK, 0, 0);
                 crate::restsync::mark_back_sent();
@@ -1498,7 +1534,7 @@ fn death_sync(
                     "death: back after our death ({:.1} s after the load, death_restore_delay_s {}), asking {} which enemies are dead",
                     in_world_since.elapsed().as_secs_f32(),
                     crate::tuning::death_restore_delay_s(),
-                    if dead.len() > 1 { "every client" } else { "the friend" }
+                    if peers.len() > 1 { "every client" } else { "the friend" }
                 ));
             }
         }
@@ -1530,9 +1566,9 @@ fn death_sync(
         }
     } else if world.take_peer_back(PeerId::HOST) {
         let host_death_at = world.peer_death_at(PeerId::HOST);
-        let we_died = world.own_death_at.is_some_and(|t| t.elapsed() < wipe_window);
-        if we_died || player.hp().is_none_or(|hp| hp <= 0) {
-            log::line("death: host is back but we died too (wipe): nothing to report");
+        let party_wiped = host_death_at.is_some_and(crate::persist::wipe_since);
+        if party_wiped || player.hp().is_none_or(|hp| hp <= 0) {
+            log::line("death: we are down or the party wiped; nothing to report");
         } else if host_death_at.is_some_and(crate::restsync::rest_after) {
             // A rest after the host's death reset our enemies too (restsync.rs).
             log::line("death: host is back, but a rest since its death reset the world for everyone: nothing to report");
@@ -1544,18 +1580,6 @@ fn death_sync(
             log::line(&format!("death: host is back, reported {} enemies dead here (ok = {ok})", ids.len()));
         }
     }
-}
-
-/// One peer counts as dead for the host's wipe check: its committed death within the
-/// window (`since` = time since it), or down on its death screen in a boss fight. HP 0 alone
-/// is not death: in Sekiro the Resurrect choice waits without limit.
-fn peer_dead_for_wipe(since: Option<std::time::Duration>, down: bool, window: std::time::Duration) -> bool {
-    since.is_some_and(|s| s < window) || down
-}
-
-/// A wipe: there is someone and everyone is dead (no peer: never, as before).
-fn all_dead(dead: &[bool]) -> bool {
-    !dead.is_empty() && dead.iter().all(|&d| d)
 }
 
 /// Max HP and posture lost per death stack (ER Seamless uses about 20 %).
@@ -1633,31 +1657,5 @@ mod party_tests {
         assert_eq!(party_state(None, true, Some(1100)), 3);
         assert_eq!(party_state(Some(&s(500, 1200, false)), true, Some(1100)), 3);
         assert_eq!(party_state(Some(&s(0, 1100, false)), true, Some(1100)), 3);
-    }
-}
-
-#[cfg(test)]
-mod death_sync_tests {
-    use super::*;
-    use std::time::Duration;
-
-    /// P4 death_sync: the host's death is a wipe only when every connected peer is dead
-    /// (3-6 players); one living client gets the dead-list request. Two players: v7.5.
-    #[test]
-    fn host_death_wipe_needs_every_peer_dead() {
-        let w = Duration::from_secs(90);
-        assert!(peer_dead_for_wipe(Some(Duration::from_secs(10)), false, w), "committed death");
-        assert!(!peer_dead_for_wipe(Some(Duration::from_secs(91)), false, w), "too long ago");
-        assert!(peer_dead_for_wipe(None, true, w), "down on its death screen");
-        assert!(!peer_dead_for_wipe(None, false, w), "at 0 HP on the resurrect screen, hidden: alive");
-        assert!(!all_dead(&[]), "no peer: never a wipe");
-        assert!(all_dead(&[true]));
-        assert!(!all_dead(&[false]));
-        for n in 2..=5 {
-            let mut d = vec![true; n];
-            assert!(all_dead(&d), "{} players", n + 1);
-            d[n / 2] = false;
-            assert!(!all_dead(&d), "one of {} alive: restore", n + 1);
-        }
     }
 }

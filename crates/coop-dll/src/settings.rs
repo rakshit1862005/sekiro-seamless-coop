@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -146,6 +146,8 @@ pub const PARTY_CONTENT_HP: u8 = 1;
 pub const PARTY_CONTENT_HP_NUMBERS: u8 = 2;
 /// overhead_player_display: 0 name + ping, 1 name only, 2 off.
 static OVERHEAD: AtomicU8 = AtomicU8::new(0);
+const DEFAULT_WOLF_RIM_STRENGTH: u8 = 18;
+static WOLF_RIM_STRENGTH: AtomicU8 = AtomicU8::new(DEFAULT_WOLF_RIM_STRENGTH);
 /// `observe` as read at start-up.
 static OBSERVE_AT_START: AtomicBool = AtomicBool::new(true);
 /// Lock-free mirror of `NetSettings::steam_invites` and `NetSettings::transport` for per-frame UI/item reads.
@@ -215,6 +217,10 @@ pub fn overhead_display() -> u8 {
     OVERHEAD.load(Relaxed)
 }
 
+pub fn wolf_rim_strength() -> u8 {
+    WOLF_RIM_STRENGTH.load(Relaxed)
+}
+
 /// Whether the observation hooks were asked for when the game started.
 #[cfg(feature = "testsync")]
 pub fn observe_at_start() -> bool {
@@ -250,7 +256,37 @@ struct Ini {
     asked: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
+/// The test launcher enables this for its child process only.
+pub fn wolf_test() -> bool {
+    wolf_test_count() > 0
+}
+
+pub fn wolf_test_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("SEKIRO_SECOND_WOLF_TEST").ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|n| (1..=crate::peers::MAX_PEERS).contains(n))
+            .unwrap_or(0)
+    })
+}
+
 impl Ini {
+    fn for_game(text: &str, wolf_test: bool) -> Self {
+        let mut ini = Self::parse(text);
+        if wolf_test {
+            for (key, value) in [
+                ("native_remote", "1"), ("n0_clones", "0"), ("native_session", "0"),
+                ("enemy_mode", "0"), ("native_spawn_delay_s", "10"), ("max_players", "6"),
+                // An echo cannot finish the fight after the only human dies.
+                ("boss_spectate", "0"),
+            ] {
+                ini.keys.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        ini
+    }
+
     fn parse(text: &str) -> Self {
         let mut m = HashMap::new();
         for line in text.lines() {
@@ -418,6 +454,7 @@ fn apply(ini: &Ini, warn: &mut Vec<String>) {
         *r = ini.text("ultrawide_resolutions");
     }
     OVERHEAD.store(ini.num("overhead_player_display", 0, 0, 2, warn) as u8, Relaxed);
+    WOLF_RIM_STRENGTH.store(ini.num("wolf_rim_strength", DEFAULT_WOLF_RIM_STRENGTH.into(), 0, 100, warn) as u8, Relaxed);
     SHOW_STATUS.store(ini.flag("show_status_overlay", true, warn), Relaxed);
     PARTY_BARS.store(ini.flag("party_hp_bars", true, warn), Relaxed);
     PARTY_POS.store(ini.choice("party_hp_position", &["head", "left", "top"], PARTY_POS_HEAD, warn), Relaxed);
@@ -525,7 +562,7 @@ player_name = @NAME@
 ; Each player gets their own drops and experience from enemies the friend killed.
 share_loot = 1
 share_exp = 1
-; Boss fights: after you die, wait on the death screen until the boss falls or the friend dies.
+; A final death in a boss fight waits for victory or a confirmed party wipe.
 boss_spectate = 1
 ; While you wait (boss_spectate = 1): 1 = no death screen, the camera follows a living player;
 ; 2 = the death screen stays, the camera follows them behind it; 0 = death screen only.
@@ -711,6 +748,8 @@ ultrawide_use_lowest_slots = 1
 ultrawide_fov = 100
 ; Above the friend's head: 0 = name and ping, 1 = name only, 2 = nothing.
 overhead_player_display = 0
+; Brightness of the colored edge on a solid co-op Wolf. 0 keeps only the outfit.
+wolf_rim_strength = 18
 ; 1 = the other players' health bars (master switch for the three settings below).
 party_hp_bars = 1
 ; Where the bars are drawn: head = under each player's name tag above their head (follows
@@ -937,7 +976,7 @@ fn describe(n: &NetSettings) -> String {
 pub fn init() {
     let path = path();
     let text = load_text().unwrap_or_default();
-    let ini = Ini::parse(&text);
+    let ini = Ini::for_game(&text, wolf_test());
     let mut warn = Vec::new();
     let net = parse_net(&ini, &mut warn);
     store_net_atomics(&net);
@@ -969,7 +1008,7 @@ pub fn tick() {
     // An editor that truncates before it writes leaves an empty file for a moment: wait.
     let Some(text) = fs::read_to_string(&path).ok().filter(|t| !t.trim().is_empty()) else { return };
     state.mtime = Some(mtime);
-    let ini = Ini::parse(&text);
+    let ini = Ini::for_game(&text, wolf_test());
     let mut warn = Vec::new();
     let net = parse_net(&ini, &mut warn);
     store_net_atomics(&net);
@@ -1163,6 +1202,19 @@ mod tests {
     }
 
     #[test]
+    fn wolf_test_overrides_only_the_live_copy() {
+        let text = "native_remote = 0\nn0_clones = 3\nnative_session = 1\nplayer_name = Kuro\nboss_spectate = 1";
+        let test = Ini::for_game(text, true);
+        assert_eq!(test.text("native_remote"), "1");
+        assert_eq!(test.text("n0_clones"), "0");
+        assert_eq!(test.text("native_session"), "0");
+        assert_eq!(test.text("player_name"), "Kuro");
+        assert_eq!(test.text("boss_spectate"), "0");
+        assert_eq!(Ini::for_game(text, false).text("boss_spectate"), "1");
+        assert_eq!(Ini::for_game(text, false).text("native_remote"), "0");
+    }
+
+    #[test]
     fn default_file_has_exactly_the_keys_the_reader_asks_for() {
         let ini = Ini::parse(&default_text());
         let mut warn = Vec::new();
@@ -1346,6 +1398,7 @@ mod tests {
         assert!(at("[ADVANCED]") < at("transport =") && at("auto_connect =") < at("[DEBUG]"));
         assert!(!t.contains("role ="));
         assert!(!t.contains("[NETWORK]"));
-        assert_eq!(t, include_str!("../../../ship-public/sekiro_coop_settings.ini"));
+        let shipped = include_str!("../../../ship-public/sekiro_coop_settings.ini");
+        assert_eq!(t, shipped.replace("\r\n", "\n"));
     }
 }
