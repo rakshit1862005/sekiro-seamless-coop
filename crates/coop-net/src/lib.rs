@@ -1,5 +1,6 @@
 //! Platform-independent co-op networking (host-testable: `cargo test -p coop-net`).
 
+pub mod nat;
 pub mod protocol;
 pub mod session;
 pub mod transport;

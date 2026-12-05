@@ -25,6 +25,7 @@ use crate::{enemies, fps, items, log, tuning};
 
 pub const FILE_NAME: &str = "sekiro_coop_settings.ini";
 const JOIN_CODE_FILE: &str = "udp_join_code.txt";
+const MY_CODE_FILE: &str = "my_udp_code.txt";
 const CHECK_EVERY: Duration = Duration::from_secs(2);
 const DEFAULT_PORT: u16 = 28100;
 
@@ -62,9 +63,14 @@ pub fn path() -> PathBuf {
     dir().join(FILE_NAME)
 }
 
-/// Where a UDP host writes the join code once the router port is open.
+/// Where a UDP host writes the join code once its internet address is known.
 pub fn join_code_path() -> PathBuf {
     dir().join(JOIN_CODE_FILE)
+}
+
+/// Where a UDP joiner writes its own code (the host puts it in `udp_punch_peers`).
+pub fn my_code_path() -> PathBuf {
+    dir().join(MY_CODE_FILE)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,7 +85,7 @@ pub enum TransportSetting {
 /// file's `role` key is ignored like any unknown key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NetSettings {
-    /// 1 (default) = private Steam invite-only lobbies (no password required); 0 = legacy password / UDP mode.
+    /// 1 = private Steam invite-only lobbies (no password required); 0 (default) = password / UDP mode.
     pub steam_invites: bool,
     pub password: String,
     /// Empty = the Steam name, else "Wolf" (resolved by `net`).
@@ -87,6 +93,10 @@ pub struct NetSettings {
     pub transport: TransportSetting,
     pub udp_host_address: String,
     pub udp_port: u16,
+    /// 1 = ask public STUN servers for our internet address (join codes, NAT warnings).
+    pub stun: bool,
+    /// `host:port` STUN servers (comma separated); empty = `coop_net::nat::DEFAULT_STUN_SERVERS`.
+    pub stun_servers: String,
     /// 1 = connect at game start without the items (the old automatic role).
     pub auto_connect: bool,
     /// [DEBUG] host and an echo peer inside this game: the puppet replays you 1 s late.
@@ -102,17 +112,34 @@ impl NetSettings {
     pub fn uses_steam_invites(&self, has_invite: bool) -> bool {
         has_invite || (self.steam_invites && self.transport != TransportSetting::Udp)
     }
+
+    /// The STUN servers a UDP session asks (none with `stun = 0`).
+    pub fn stun_server_list(&self) -> Vec<String> {
+        if !self.stun {
+            return Vec::new();
+        }
+        let own: Vec<String> = self
+            .stun_servers
+            .split([',', ';', ' ', '\t'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if own.is_empty() { coop_net::nat::DEFAULT_STUN_SERVERS.iter().map(|s| (*s).to_owned()).collect() } else { own }
+    }
 }
 
 impl Default for NetSettings {
     fn default() -> Self {
         Self {
-            steam_invites: true,
+            steam_invites: false,
             password: String::new(),
             player_name: String::new(),
-            transport: TransportSetting::Auto,
+            transport: TransportSetting::Udp,
             udp_host_address: String::new(),
             udp_port: DEFAULT_PORT,
+            stun: true,
+            stun_servers: String::new(),
             auto_connect: false,
             loopback: false,
             loopback_peers: 0,
@@ -151,9 +178,11 @@ static WOLF_RIM_STRENGTH: AtomicU8 = AtomicU8::new(DEFAULT_WOLF_RIM_STRENGTH);
 /// `observe` as read at start-up.
 static OBSERVE_AT_START: AtomicBool = AtomicBool::new(true);
 /// Lock-free mirror of `NetSettings::steam_invites` and `NetSettings::transport` for per-frame UI/item reads.
-static STEAM_INVITES: AtomicBool = AtomicBool::new(true);
+static STEAM_INVITES: AtomicBool = AtomicBool::new(false);
 /// 0 = Auto, 1 = Steam, 2 = Udp.
-static TRANSPORT: AtomicU8 = AtomicU8::new(0);
+static TRANSPORT: AtomicU8 = AtomicU8::new(2);
+/// `udp_punch_peers` (live, no reconnect): a counter bumped on every change, and the text.
+static PUNCH_PEERS: Mutex<(u64, String)> = Mutex::new((0, String::new()));
 
 fn store_net_atomics(net: &NetSettings) {
     STEAM_INVITES.store(net.steam_invites, Relaxed);
@@ -178,6 +207,21 @@ pub fn uses_steam_invites() -> bool {
 
 pub fn net() -> NetSettings {
     STATE.lock().ok().and_then(|s| s.as_ref().map(|s| s.net.clone())).unwrap_or_default()
+}
+
+/// `udp_punch_peers` as written (parsed by net.rs) and its change counter: a session applies
+/// the list whenever the counter differs from the one it applied last.
+pub fn punch_peers_text() -> (u64, String) {
+    PUNCH_PEERS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn store_punch_peers(text: String) {
+    if let Ok(mut g) = PUNCH_PEERS.lock()
+        && g.1 != text
+    {
+        g.0 += 1;
+        g.1 = text;
+    }
 }
 
 /// True once after the network keys changed (or the file first appeared): reconnect.
@@ -366,22 +410,25 @@ impl Ini {
 }
 
 fn parse_net(ini: &Ini, warn: &mut Vec<String>) -> NetSettings {
+    // Default: direct UDP (works without Steam and across networks).
     let transport = match ini.text("transport").to_lowercase().as_str() {
-        "" | "auto" => TransportSetting::Auto,
+        "auto" => TransportSetting::Auto,
         "steam" => TransportSetting::Steam,
-        "udp" => TransportSetting::Udp,
+        "" | "udp" => TransportSetting::Udp,
         other => {
-            warn.push(format!("transport = {other:?} is not auto/steam/udp, using auto"));
-            TransportSetting::Auto
+            warn.push(format!("transport = {other:?} is not auto/steam/udp, using udp"));
+            TransportSetting::Udp
         }
     };
     NetSettings {
-        steam_invites: ini.flag("steam_invites", true, warn),
+        steam_invites: ini.flag("steam_invites", false, warn),
         password: ini.text("password"),
         player_name: ini.text("player_name"),
         transport,
         udp_host_address: ini.text("udp_host_address"),
         udp_port: ini.num("udp_port", DEFAULT_PORT as u32, 1024, 65535, warn) as u16,
+        stun: ini.flag("stun", true, warn),
+        stun_servers: ini.text("stun_servers"),
         auto_connect: ini.flag("auto_connect", false, warn),
         loopback: ini.flag("loopback", false, warn),
         loopback_peers: ini.num("loopback_peers", 0, 0, crate::peers::MAX_PEERS as u32, warn) as u8,
@@ -472,6 +519,8 @@ fn apply(ini: &Ini, warn: &mut Vec<String>) {
     tuning::MAX_PLAYERS.store(ini.num("max_players", 6, 2, max_players, warn) as u8, Relaxed);
     let native_max = ini.num("native_session_max_players", max_players, 2, max_players, warn);
     crate::nsession::MAX_NATIVE_PLAYERS.store(native_max as u8, Relaxed);
+    // Hole punching toward these joiner codes (net.rs applies a changed list to the open session).
+    store_punch_peers(ini.text("udp_punch_peers"));
 
     // [DEBUG]
     tuning::NATIVE_REMOTE.store(ini.flag("native_remote", true, warn), Relaxed);
@@ -542,20 +591,19 @@ const TEMPLATE: &str = "\
 ;   Kindred Charm  = find your friend's world and join it (when steam_invites = 0).
 ;   Severed Thread = leave co-op / close your world.
 
-; 1 (default) = Steam Invite mode: open a private invite-only lobby with Kindred Bell,
-;     then ring Kindred Bell a second time while hosting to open the Steam Invite menu
-;     and invite friends. Friends join by accepting the invite in Steam (\"Join Game\").
-;     No password is required, and only players you specifically invite can join
-;     (lobby is private, never public or searchable).
-; 0 = Password / UDP mode: requires the same password below on all machines (searches by
-;     password over Steam or connects via direct UDP).
-steam_invites = 1
+; 0 (default) = Password / UDP mode: everyone uses the same password below. The host opens
+;     their world with Kindred Bell, friends join with Kindred Charm over direct UDP. Works
+;     without Steam and between different networks (see the ADVANCED section and UDP-GUIDE.txt).
+; 1 = Steam Invite mode (needs Sekiro owned on Steam, with Steam running): Kindred Bell opens
+;     a private invite-only lobby, ringing it again opens the Steam Invite menu, and friends
+;     join by accepting the invite in Steam. No password is required.
+steam_invites = 0
 
-; Password for co-op when steam_invites = 0 (or over direct UDP). With steam_invites = 1
-; you can leave this empty; if set while steam_invites = 1, invited friends must also match it.
-; It is never sent anywhere as text, only as a one-way hash.
+; Password for co-op. Required in UDP mode: co-op stays off while it is empty, and only
+; players with the same password can join. Use a long random one: on the internet it is the
+; only thing that keeps strangers out. It is never sent as text, only as a hash.
 password = @PASSWORD@
-; Name shown above your head. Empty = your Steam name.
+; Name shown above your head. Empty = your Steam name (Wolf without Steam).
 player_name = @NAME@
 
 [GAMEPLAY]
@@ -773,16 +821,31 @@ custom_icons = 1
 native_notices = 0
 
 [ADVANCED]
-; Changing anything here (or the password / name) restarts the connection.
-; auto = Steam (falls back to Direct UDP if Steam lobbies are unavailable and a password is set).
-; steam = Steam only. udp = Direct UDP only (connects immediately, requires a password below;
-;     no need to change steam_invites). Can also be switched in-game in Options > CooP Sekiro Settings.
+; Changing anything here (or the password / name) restarts the connection, except
+;     udp_punch_peers, which applies at once.
+; udp (default) = Direct UDP only (connects immediately, requires a password; no Steam needed).
+; auto = Steam first, then Direct UDP after 15 s if Steam lobbies are unavailable and a
+;     password is set. steam = Steam only. Can also be switched in-game in Options > CooP Sekiro Settings.
 transport = @TRANSPORT@
-; Joining over UDP: the host's IP address, e.g. 203.0.113.7 or 203.0.113.7:28100.
-; A UDP host finds its address in udp_join_code.txt next to this file.
+; Joining over UDP: the host's join code, e.g. 203.0.113.7:28100 (the host's status line
+;     shows it, and it is saved to udp_join_code.txt next to this file). When you all use a
+;     virtual LAN (Tailscale, ZeroTier, Radmin VPN), put the host's VPN IP here instead.
 udp_host_address = @HOST@
-; UDP port the host listens on (opened in the router with UPnP).
+; UDP port. The host listens on it (and opens it in the router with UPnP); a joiner uses it
+;     too when it is free, so the joiner's own code stays the same between sessions.
 udp_port = 28100
+; Playing across different networks: 1 = ask public STUN servers which internet address
+;     your router gives the game. Only used for the join codes and the warnings on the
+;     status line; the servers see your IP address and nothing else. 0 = off.
+stun = 1
+; STUN servers to ask, comma separated host:port. Empty = built-in list (Google, Cloudflare).
+stun_servers =
+; Host only, hole punching (applies at once, no restart): your joiners' own codes, comma
+;     separated, e.g. udp_punch_peers = 198.51.100.4:28100, 192.0.2.77:28100
+;     A joiner sees their code on the status line (your code ...) and in my_udp_code.txt.
+;     Your game then sends small packets to those addresses so both routers let the
+;     connection through without port forwarding. Not needed with UPnP, a forwarded port or a VPN.
+udp_punch_peers =
 ; 1 = connect at game start without the items (find a friend with the same
 ;     password, or open your world). 0 = the items decide.
 auto_connect = 0
@@ -930,8 +993,8 @@ fn load_text() -> Option<String> {
         Err(_) => {
             let legacy = read_legacy();
             let migrated = !legacy.password.is_empty() || !legacy.name.is_empty() || !legacy.host.is_empty();
-            // The legacy host address means the old UDP/Tailscale setup: keep using UDP.
-            let transport = if legacy.host.is_empty() { "auto" } else { "udp" };
+            // Direct UDP is the default (works without Steam and across networks).
+            let transport = "udp";
             let name = if legacy.name == "Wolf" { "" } else { legacy.name.as_str() };
             let text = TEMPLATE
                 .replace("@PASSWORD@", &legacy.password)
@@ -958,11 +1021,12 @@ fn load_text() -> Option<String> {
 
 fn describe(n: &NetSettings) -> String {
     format!(
-        "steam_invites {}, transport {:?}, udp {}:{}, name {:?}, password {}, auto_connect {}, loopback {}, loopback_peers {}",
+        "steam_invites {}, transport {:?}, udp {}:{}, stun {}, name {:?}, password {}, auto_connect {}, loopback {}, loopback_peers {}",
         n.steam_invites,
         n.transport,
         if n.udp_host_address.is_empty() { "-" } else { n.udp_host_address.as_str() },
         n.udp_port,
+        if n.stun { if n.stun_servers.trim().is_empty() { "default servers" } else { n.stun_servers.as_str() } } else { "off" },
         n.player_name,
         if n.password.is_empty() { "NOT SET" } else { "set" },
         n.auto_connect,
@@ -1120,7 +1184,7 @@ pub fn ini_text() -> Option<String> {
 
 /// The commented default file with the placeholders blanked: the built-in default of every key.
 pub fn default_ini_text() -> String {
-    TEMPLATE.replace("@PASSWORD@", "").replace("@NAME@", "").replace("@TRANSPORT@", "auto").replace("@HOST@", "")
+    TEMPLATE.replace("@PASSWORD@", "").replace("@NAME@", "").replace("@TRANSPORT@", "udp").replace("@HOST@", "")
 }
 
 #[cfg(test)]
@@ -1181,7 +1245,7 @@ mod rewrite_tests {
     }
 
     fn default_template_text() -> String {
-        TEMPLATE.replace("@PASSWORD@", "").replace("@NAME@", "").replace("@TRANSPORT@", "auto").replace("@HOST@", "")
+        TEMPLATE.replace("@PASSWORD@", "").replace("@NAME@", "").replace("@TRANSPORT@", "udp").replace("@HOST@", "")
     }
 
     #[test]
@@ -1198,7 +1262,7 @@ mod tests {
     use super::*;
 
     fn default_text() -> String {
-        TEMPLATE.replace("@PASSWORD@", "").replace("@NAME@", "").replace("@TRANSPORT@", "auto").replace("@HOST@", "")
+        TEMPLATE.replace("@PASSWORD@", "").replace("@NAME@", "").replace("@TRANSPORT@", "udp").replace("@HOST@", "")
     }
 
     #[test]
@@ -1298,7 +1362,8 @@ mod tests {
         assert!(warn.is_empty(), "{warn:?}");
         assert!(net.auto_connect);
         assert_eq!(net.player_name, "");
-        assert_eq!(net.transport, TransportSetting::Auto);
+        // No transport key: Direct UDP (works without Steam).
+        assert_eq!(net.transport, TransportSetting::Udp);
     }
 
     /// The 3-6 player keys (PLAN-MULTIPLAYER §3): in the default file with the multiplayer
@@ -1361,10 +1426,33 @@ mod tests {
     }
 
     #[test]
-    fn steam_invites_defaults_on_and_toggles_off() {
+    fn udp_and_stun_are_the_default_network_keys() {
         let mut warn = Vec::new();
-        assert!(parse_net(&Ini::parse(""), &mut warn).steam_invites);
-        assert!(parse_net(&Ini::parse(&default_text()), &mut warn).steam_invites);
+        let net = parse_net(&Ini::parse(&default_text()), &mut warn);
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!(net.transport, TransportSetting::Udp);
+        assert!(net.stun);
+        assert_eq!(net.stun_servers, "");
+        let ini = Ini::parse(&default_text());
+        assert_eq!(ini.keys.get("udp_punch_peers").map(String::as_str), Some(""));
+        let defaults: Vec<String> = coop_net::nat::DEFAULT_STUN_SERVERS.iter().map(|s| (*s).to_owned()).collect();
+        assert_eq!(net.stun_server_list(), defaults);
+        let own = parse_net(&Ini::parse("stun_servers = a.example:3478, b.example:19302\n"), &mut warn);
+        assert_eq!(own.stun_server_list(), vec!["a.example:3478".to_owned(), "b.example:19302".to_owned()]);
+        let off = parse_net(&Ini::parse("stun = 0\nstun_servers = a.example:3478\n"), &mut warn);
+        assert!(off.stun_server_list().is_empty());
+        assert!(warn.is_empty(), "{warn:?}");
+        // A changed STUN key reconnects (it is part of NetSettings); udp_punch_peers does not.
+        assert_ne!(net, off);
+        let punched = parse_net(&Ini::parse(&format!("{}\nudp_punch_peers = 198.51.100.4:28100\n", default_text())), &mut warn);
+        assert_eq!(net, punched);
+    }
+
+    #[test]
+    fn steam_invites_defaults_off_and_toggles_on() {
+        let mut warn = Vec::new();
+        assert!(!parse_net(&Ini::parse(""), &mut warn).steam_invites);
+        assert!(!parse_net(&Ini::parse(&default_text()), &mut warn).steam_invites);
         assert!(!parse_net(&Ini::parse("steam_invites = 0\n"), &mut warn).steam_invites);
         assert!(parse_net(&Ini::parse("steam_invites = 1\n"), &mut warn).steam_invites);
         assert!(warn.is_empty(), "{warn:?}");
@@ -1372,7 +1460,11 @@ mod tests {
 
     #[test]
     fn uses_steam_invites_respects_explicit_udp_and_pending_invites() {
-        let auto_inv = NetSettings::default();
+        // The default (Direct UDP, no Steam invites) only follows an accepted invite.
+        assert!(!NetSettings::default().uses_steam_invites(false));
+        assert!(NetSettings::default().uses_steam_invites(true));
+
+        let auto_inv = NetSettings { steam_invites: true, transport: TransportSetting::Auto, ..Default::default() };
         assert!(auto_inv.uses_steam_invites(false));
         assert!(auto_inv.uses_steam_invites(true));
 

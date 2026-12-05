@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use coop_net::nat::{NatHandle, NatStatus, NatTransport};
 use coop_net::upnp::{self, Mapping};
 use coop_net::{
     DST_ALL, Datagram, Event, Inert, LeaveWhy, RejectReason, Role, Session, Snapshot, steam_addr, steam_id_of,
@@ -302,6 +303,8 @@ struct UdpOpen {
     upnp: Option<Arc<Mutex<UpnpState>>>,
     /// Joiner: the host's address (for the status line).
     peer: Option<SocketAddr>,
+    /// Our internet address (STUN) and hole punching on the session's socket.
+    nat: Option<NatHandle>,
 }
 
 /// The display name: the setting, else the Steam name, else "Wolf".
@@ -368,12 +371,28 @@ fn wine_install_id() -> String {
 }
 
 /// A UDP session on `bind`, with the echo peers' queues beside the socket when `hub` is set.
-fn udp_session(bind: SocketAddr, role: Role, cfg: &NetSettings, name: &str, hub: Option<&Hub>) -> io::Result<Session> {
+/// With `nat` (the STUN servers, possibly none) the socket sits behind a `NatTransport`: it
+/// learns our internet address and can punch holes toward `udp_punch_peers`.
+fn udp_session(
+    bind: SocketAddr,
+    role: Role,
+    cfg: &NetSettings,
+    name: &str,
+    hub: Option<&Hub>,
+    nat: Option<&[String]>,
+) -> io::Result<(Session, Option<NatHandle>)> {
     let sock = UdpSocket::bind(bind)?;
     sock.set_nonblocking(true)?;
-    let mut s = Session::with_transport(wrap(Box::new(sock), hub), role, &cfg.password, name);
+    let (inner, handle): (Box<dyn Datagram + Send>, Option<NatHandle>) = match nat {
+        Some(servers) => {
+            let (t, h) = NatTransport::new(Box::new(sock), servers);
+            (Box::new(t), Some(h))
+        }
+        None => (Box::new(sock), None),
+    };
+    let mut s = Session::with_transport(wrap(inner, hub), role, &cfg.password, name);
     s.set_uid(udp_uid());
-    Ok(s)
+    Ok((s, handle))
 }
 
 fn open_udp(cfg: &NetSettings, want: Want, name: &str, hub: Option<&Hub>) -> Result<UdpOpen, String> {
@@ -384,22 +403,35 @@ fn open_udp(cfg: &NetSettings, want: Want, name: &str, hub: Option<&Hub>) -> Res
     };
     if host {
         let listen = SocketAddr::from(([0, 0, 0, 0], cfg.udp_port));
-        let session = udp_session(listen, Role::Host, cfg, name, hub)
+        let (session, nat) = udp_session(listen, Role::Host, cfg, name, hub, Some(&cfg.stun_server_list()))
             .map_err(|e| format!("could not open UDP port {}: {e}", cfg.udp_port))?;
         // Test builds: the friend's play.cmd downloads our DLL BEFORE his game
         // starts, so serve it from the moment we host, not once in the world
         // (live 2026-10-23: he launched while we were still loading).
         #[cfg(feature = "testsync")]
         crate::testsync::start_http_server();
-        Ok(UdpOpen { session, role: RoleState::Host, upnp: Some(start_upnp(cfg.udp_port)), peer: None })
+        Ok(UdpOpen { session, role: RoleState::Host, upnp: Some(start_upnp(cfg.udp_port)), peer: None, nat })
     } else {
         let host = parse_udp_address(&cfg.udp_host_address, cfg.udp_port)
             .ok_or_else(|| "udp_host_address is missing or not an IP address".to_owned())?;
-        let any: SocketAddr = "0.0.0.0:0".parse().unwrap();
+        let stun = cfg.stun_server_list();
+        // Our own port is `udp_port` when it is free, so our code (for the host's
+        // udp_punch_peers) stays the same between sessions; else any free port.
         // No echo peers on a joiner (they only run while we host).
-        let session = udp_session(any, Role::Client { host }, cfg, name, None)
-            .map_err(|e| format!("could not open a UDP socket: {e}"))?;
-        Ok(UdpOpen { session, role: RoleState::Client, upnp: None, peer: Some(host) })
+        let fixed = SocketAddr::from(([0, 0, 0, 0], cfg.udp_port));
+        let (session, nat) = match udp_session(fixed, Role::Client { host }, cfg, name, None, Some(&stun)) {
+            Ok(s) => s,
+            Err(e) => {
+                log::line(&format!("net: UDP port {} not free for joining ({e}), using a random port", cfg.udp_port));
+                let any = SocketAddr::from(([0, 0, 0, 0], 0));
+                udp_session(any, Role::Client { host }, cfg, name, None, Some(&stun))
+                    .map_err(|e| format!("could not open a UDP socket: {e}"))?
+            }
+        };
+        if let Ok(local) = session.local_addr() {
+            log::line(&format!("net: joining {host} from local UDP port {}", local.port()));
+        }
+        Ok(UdpOpen { session, role: RoleState::Client, upnp: None, peer: Some(host), nat })
     }
 }
 
@@ -850,6 +882,14 @@ pub struct Net {
     own_name: String,
     /// UDP host only: UPnP result, filled by a background thread (can take seconds).
     upnp: Option<Arc<Mutex<UpnpState>>>,
+    /// UDP: our internet address (STUN) and hole punching on the session's socket.
+    nat: Option<NatHandle>,
+    /// The `udp_punch_peers` change counter last applied to `nat` (`u64::MAX`: none yet).
+    punch_gen: u64,
+    /// The STUN status last logged.
+    nat_logged: Option<NatStatus>,
+    /// The code file we wrote (host: udp_join_code.txt, joiner: my_udp_code.txt) and its text.
+    code_file: Option<(std::path::PathBuf, String)>,
     /// New on every (re)connection (unique across `Net`s, `EPOCHS`); the client re-runs
     /// the join and the host resends the join snapshot then.
     epoch: u64,
@@ -1030,6 +1070,10 @@ impl Net {
             join_needs_address: false,
             own_name: DEFAULT_NAME.to_owned(),
             upnp: None,
+            nat: None,
+            punch_gen: u64::MAX,
+            nat_logged: None,
+            code_file: None,
             epoch: EPOCHS.load(Ordering::Acquire),
             connected_once: false,
             enemy_inbox: Vec::new(),
@@ -1051,6 +1095,7 @@ impl Net {
         net.role = u.role;
         net.upnp = u.upnp;
         net.udp_peer = u.peer;
+        net.nat = u.nat;
         net
     }
 
@@ -1059,7 +1104,7 @@ impl Net {
     fn loopback(cfg: NetSettings) -> Option<Self> {
         let local: SocketAddr = format!("127.0.0.1:{}", cfg.udp_port).parse().unwrap();
         let (hub, extra) = EchoPeer::hub_of((cfg.loopback_peers as usize).saturating_sub(1), 1, &cfg);
-        let made = udp_session(local, Role::Host, &cfg, "loopback-host", hub.as_ref()).and_then(|h| {
+        let made = udp_session(local, Role::Host, &cfg, "loopback-host", hub.as_ref(), None).and_then(|(h, _)| {
             let peer = Session::new("127.0.0.1:0".parse().unwrap(), Role::Client { host: local }, &cfg.password, "loopback-echo")?;
             Ok((h, peer))
         });
@@ -1202,6 +1247,8 @@ impl Net {
                 self.role = u.role;
                 self.upnp = u.upnp;
                 self.udp_peer = u.peer;
+                self.nat = u.nat;
+                self.punch_gen = u64::MAX;
                 self.transport = Transport::Udp;
                 true
             }
@@ -1250,6 +1297,7 @@ impl Net {
     pub fn on_frame(&mut self, player: Option<Chr>, anim: i32, motion: &mut crate::motion::Motion) {
         let now = Instant::now();
         self.steam_tick(now);
+        self.nat_tick();
 
         self.hkb_inbox.clear();
         // Enemy states are consumed in this same frame (enemies.rs runs after
@@ -1734,7 +1782,11 @@ impl Net {
         }
         match self.role {
             RoleState::Host => self.join_info().unwrap_or_else(|| "hosting - waiting for a companion".into()),
-            RoleState::Client => format!("searching for host at {} (UDP)...", self.udp_peer.map_or_else(String::new, |a| a.to_string())),
+            RoleState::Client => format!(
+                "searching for host at {} (UDP)...{}",
+                self.udp_peer.map_or_else(String::new, |a| a.to_string()),
+                self.joiner_code_hint()
+            ),
             RoleState::Loopback => "loopback test, waiting for the echo peer".into(),
             RoleState::Pending => "starting...".into(),
         }
@@ -1778,11 +1830,7 @@ fn start_upnp(port: u16) -> Arc<Mutex<UpnpState>> {
                         ""
                     }
                 ));
-                let path = settings::join_code_path();
-                match fs::write(&path, m.join_code()) {
-                    Ok(()) => log::line(&format!("upnp: join code written to {}", path.display())),
-                    Err(e) => log::line(&format!("upnp: could not write {}: {e}", path.display())),
-                }
+                // The join code file is written on the game thread (`Net::nat_tick`).
                 UpnpState::Mapped(m)
             }
             Err(e) => {
@@ -1801,9 +1849,160 @@ fn start_upnp(port: u16) -> Arc<Mutex<UpnpState>> {
     state
 }
 
+/// The router port mapping as far as the join code is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpnpView {
+    Working,
+    Mapped(Ipv4Addr, u16),
+    Failed,
+}
+
+/// How friends on other networks reach a UDP host, from UPnP and STUN together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Reach {
+    /// UPnP (or STUN, when UPnP could not help) is still working.
+    Working,
+    /// The router port is open (UPnP) on a public IP: the code works as it is.
+    Open(String),
+    /// No open router port, but STUN knows our internet address: the code works once we
+    /// punch toward the friend (`udp_punch_peers`) or the port is forwarded by hand.
+    /// `cgnat`: the router itself has no public IP (carrier-grade / double NAT), so port
+    /// forwarding on it cannot help either.
+    Punch { code: String, cgnat: bool },
+    /// Like `Punch`, but the NAT gives every destination its own port (symmetric NAT):
+    /// hole punching will not work, only a forwarded port or a VPN.
+    Strict { code: String, cgnat: bool },
+    /// Neither UPnP nor STUN helped: the old UPnP texts apply.
+    Unknown,
+}
+
+fn host_reach(upnp: UpnpView, stun: &NatStatus) -> Reach {
+    let cgnat = match upnp {
+        UpnpView::Working => return Reach::Working,
+        UpnpView::Mapped(ip, port) if !upnp::is_non_public(ip) => return Reach::Open(format!("{ip}:{port}")),
+        UpnpView::Mapped(..) => true,
+        UpnpView::Failed => false,
+    };
+    match stun {
+        NatStatus::Found { public, mapping_varies: Some(true) } => Reach::Strict { code: public.to_string(), cgnat },
+        NatStatus::Found { public, .. } => Reach::Punch { code: public.to_string(), cgnat },
+        NatStatus::Resolving | NatStatus::Querying => Reach::Working,
+        NatStatus::Disabled | NatStatus::Failed(_) => Reach::Unknown,
+    }
+}
+
 impl Net {
+    fn upnp_view(&self) -> Option<UpnpView> {
+        let state = self.upnp.as_ref()?.lock().ok()?;
+        Some(match &*state {
+            UpnpState::Working => UpnpView::Working,
+            UpnpState::Mapped(m) => UpnpView::Mapped(m.external_ip, m.port),
+            UpnpState::Failed(..) => UpnpView::Failed,
+        })
+    }
+
+    /// UDP host: what friends can reach (None when this is not a UDP host).
+    fn reach(&self) -> Option<Reach> {
+        let upnp = self.upnp_view()?;
+        let stun = self.nat.as_ref().map_or(NatStatus::Disabled, NatHandle::status);
+        Some(host_reach(upnp, &stun))
+    }
+
+    /// The code a friend needs: host = our join code, joiner = our own code (for the host's
+    /// `udp_punch_peers`).
+    fn own_code(&self) -> Option<String> {
+        match self.role {
+            RoleState::Host => match self.reach()? {
+                Reach::Open(c) | Reach::Punch { code: c, .. } | Reach::Strict { code: c, .. } => Some(c),
+                Reach::Working | Reach::Unknown => None,
+            },
+            RoleState::Client => self.nat.as_ref()?.public_addr().map(|a| a.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Joiner status tail: our own code, so the host can punch toward us.
+    fn joiner_code_hint(&self) -> String {
+        let Some(nat) = &self.nat else { return String::new() };
+        match nat.status() {
+            NatStatus::Found { public, mapping_varies } => format!(
+                " Your code {public} (host: add it to udp_punch_peers if this never connects){}",
+                if mapping_varies == Some(true) { ". WARNING: strict NAT here, if it never connects use a VPN" } else { "" }
+            ),
+            _ => String::new(),
+        }
+    }
+
+    /// Once per frame: the live `udp_punch_peers` list, the STUN log line, the code files.
+    fn nat_tick(&mut self) {
+        let Some(nat) = self.nat.clone() else { return };
+        let (generation, text) = settings::punch_peers_text();
+        if generation != self.punch_gen {
+            self.punch_gen = generation;
+            let (peers, bad) = coop_net::nat::parse_peer_list(&text, self.cfg.udp_port);
+            for b in &bad {
+                log::line(&format!("net: udp_punch_peers: ignoring {b:?} (not an ip:port, or more than {})", coop_net::nat::MAX_PUNCH_PEERS));
+            }
+            if !peers.is_empty() || !nat.punch_peers().is_empty() {
+                let list: Vec<String> = peers.iter().map(SocketAddr::to_string).collect();
+                log::line(&format!("net: hole punching toward [{}]", list.join(", ")));
+            }
+            nat.set_punch_peers(peers);
+        }
+        let status = nat.status();
+        if self.nat_logged.as_ref() != Some(&status) {
+            log::line(&format!("net: stun {status:?}"));
+            self.nat_logged = Some(status);
+        }
+        let want = match (self.role, self.own_code()) {
+            (RoleState::Host, Some(c)) => Some((settings::join_code_path(), c)),
+            (RoleState::Client, Some(c)) => Some((settings::my_code_path(), c)),
+            _ => None,
+        };
+        if want != self.code_file {
+            if let Some((old, _)) = &self.code_file
+                && want.as_ref().is_none_or(|(new, _)| new != old)
+            {
+                let _ = fs::remove_file(old);
+            }
+            if let Some((path, code)) = &want {
+                match fs::write(path, code) {
+                    Ok(()) => log::line(&format!("net: code {code} written to {}", path.display())),
+                    Err(e) => log::line(&format!("net: could not write {}: {e}", path.display())),
+                }
+            }
+            self.code_file = want;
+        }
+    }
+
     /// UDP host: the join code to give a friend, or why there is none.
     fn join_info(&self) -> Option<String> {
+        let port = self.cfg.udp_port;
+        let punching = self.nat.as_ref().map_or(0, |n| n.punch_peers().len());
+        let punch_tail = if punching > 0 { format!(", hole punching toward {punching} friend(s)") } else { String::new() };
+        match self.reach()? {
+            Reach::Working => return Some("UDP host, finding your internet address (UPnP / STUN)...".into()),
+            Reach::Open(code) => return Some(format!("UDP host, join code {code} (saved to udp_join_code.txt)")),
+            Reach::Punch { code, cgnat } => {
+                let why = if cgnat { "your router has no public IP (carrier-grade NAT)" } else { "no open router port (UPnP off)" };
+                return Some(if punching > 0 {
+                    format!("UDP host, join code {code}{punch_tail}")
+                } else if cgnat {
+                    format!("UDP host, join code {code} - {why}: put friends' codes in udp_punch_peers, or use a VPN")
+                } else {
+                    format!("UDP host, join code {code} - {why}: put friends' codes in udp_punch_peers, forward UDP {port}, or use a VPN")
+                });
+            }
+            Reach::Strict { code, cgnat } => {
+                let fix = if cgnat {
+                    "use a VPN (Tailscale / ZeroTier / Radmin)".to_owned()
+                } else {
+                    format!("forward UDP {port} in the router, or use a VPN")
+                };
+                return Some(format!("UDP host, join code {code}{punch_tail} - WARNING: strict NAT, friends may not get in: {fix}"));
+            }
+            Reach::Unknown => {}
+        }
         let state = self.upnp.as_ref()?.lock().ok()?;
         Some(match &*state {
             UpnpState::Working => "UDP host, opening the router port (UPnP)...".into(),
@@ -1833,8 +2032,10 @@ impl Drop for Net {
             && let UpnpState::Mapped(m) = &*state
         {
             let _ = m.remove();
-            // The code is stale once the port is closed.
-            let _ = fs::remove_file(settings::join_code_path());
+        }
+        // The code is stale once the socket is closed.
+        if let Some((path, _)) = self.code_file.take() {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -1999,6 +2200,59 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(public: &str, varies: Option<bool>) -> NatStatus {
+        NatStatus::Found { public: public.parse().unwrap(), mapping_varies: varies }
+    }
+
+    #[test]
+    fn host_reach_prefers_an_open_public_upnp_port() {
+        let up = UpnpView::Mapped(Ipv4Addr::new(203, 0, 113, 7), 28100);
+        assert_eq!(host_reach(up, &NatStatus::Querying), Reach::Open("203.0.113.7:28100".into()));
+        assert_eq!(host_reach(up, &found("203.0.113.7:28100", Some(true))), Reach::Open("203.0.113.7:28100".into()));
+        assert_eq!(host_reach(up, &NatStatus::Failed("x".into())), Reach::Open("203.0.113.7:28100".into()));
+    }
+
+    #[test]
+    fn host_reach_waits_for_upnp_then_stun() {
+        assert_eq!(host_reach(UpnpView::Working, &found("198.51.100.1:5000", None)), Reach::Working);
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Resolving), Reach::Working);
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Querying), Reach::Working);
+    }
+
+    #[test]
+    fn host_reach_uses_stun_without_upnp() {
+        assert_eq!(
+            host_reach(UpnpView::Failed, &found("198.51.100.1:28100", Some(false))),
+            Reach::Punch { code: "198.51.100.1:28100".into(), cgnat: false }
+        );
+        assert_eq!(
+            host_reach(UpnpView::Failed, &found("198.51.100.1:40000", None)),
+            Reach::Punch { code: "198.51.100.1:40000".into(), cgnat: false }
+        );
+        assert_eq!(
+            host_reach(UpnpView::Failed, &found("198.51.100.1:40000", Some(true))),
+            Reach::Strict { code: "198.51.100.1:40000".into(), cgnat: false }
+        );
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Failed("x".into())), Reach::Unknown);
+        assert_eq!(host_reach(UpnpView::Failed, &NatStatus::Disabled), Reach::Unknown);
+    }
+
+    #[test]
+    fn host_reach_sees_carrier_grade_nat() {
+        // UPnP worked on a router whose WAN address is 100.64/10: the mapping is useless.
+        let up = UpnpView::Mapped(Ipv4Addr::new(100, 72, 1, 2), 28100);
+        assert_eq!(
+            host_reach(up, &found("198.51.100.1:28100", Some(false))),
+            Reach::Punch { code: "198.51.100.1:28100".into(), cgnat: true }
+        );
+        assert_eq!(
+            host_reach(up, &found("198.51.100.1:61000", Some(true))),
+            Reach::Strict { code: "198.51.100.1:61000".into(), cgnat: true }
+        );
+        assert_eq!(host_reach(up, &NatStatus::Querying), Reach::Working);
+        assert_eq!(host_reach(up, &NatStatus::Disabled), Reach::Unknown);
+    }
 
     fn snap(hp: i32, hidden: bool) -> Snapshot {
         Snapshot { hp, hidden, pos: [1.0, 2.0, 3.0], ..Default::default() }
@@ -2230,8 +2484,11 @@ mod tests {
 
     #[test]
     fn direct_udp_and_fallback_respect_transport_password_and_invites() {
-        let base = NetSettings::default();
-        // Default Auto + Steam Invites: Steam first for host, direct UDP only when Join has udp_host_address.
+        // This build's default (transport = udp): Direct UDP at once for both roles.
+        assert!(should_open_udp_directly(&NetSettings::default(), Want::Host, None));
+        assert!(should_open_udp_directly(&NetSettings::default(), Want::Join, None));
+        let base = NetSettings { steam_invites: true, transport: TransportSetting::Auto, ..Default::default() };
+        // Auto + Steam Invites: Steam first for host, direct UDP only when Join has udp_host_address.
         assert!(!should_open_udp_directly(&base, Want::Host, None));
         assert!(!should_open_udp_directly(&base, Want::Join, None));
         let join_addr = NetSettings { udp_host_address: "192.168.1.10:28100".into(), ..base.clone() };
