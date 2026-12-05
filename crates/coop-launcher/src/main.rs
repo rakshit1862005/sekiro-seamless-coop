@@ -12,6 +12,8 @@ const DLL_SUBFOLDER: &str = "CoopSekiro";
 const DLL_NAME: &str = "sekiro_coop.dll";
 const SETTINGS_NAME: &str = "sekiro_coop_settings.ini";
 const GAME_EXE_NAME: &str = "sekiro.exe";
+const DINPUT8_NAME: &str = "dinput8.dll";
+const DINPUT8_ASIDE_NAME: &str = "dinput8.dll.coop-disabled";
 
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 const MEM_COMMIT_RESERVE: u32 = 0x1000 | 0x2000;
@@ -20,6 +22,7 @@ const PAGE_READWRITE: u32 = 0x04;
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
 const MB_OK: u32 = 0x0000_0000;
 const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONWARNING: u32 = 0x0000_0030;
 const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF;
 const HKEY_LOCAL_MACHINE: isize = -0x7FFF_FFFE;
 const KEY_READ: u32 = 0x20019;
@@ -202,10 +205,18 @@ fn win32_err(code: u32) -> String {
     }
 }
 
-fn show_error(msg: &str) {
+fn show_message(msg: &str, icon: u32) {
     let title = to_wide("CooP Sekiro Launcher");
     let body = to_wide(msg);
-    unsafe { MessageBoxW(null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    unsafe { MessageBoxW(null_mut(), body.as_ptr(), title.as_ptr(), MB_OK | icon) };
+}
+
+fn show_error(msg: &str) {
+    show_message(msg, MB_ICONERROR);
+}
+
+fn show_warning(msg: &str) {
+    show_message(msg, MB_ICONWARNING);
 }
 
 fn abs_windows_path(p: &Path) -> Result<PathBuf, String> {
@@ -358,6 +369,107 @@ fn find_game_exe(launcher_dir: &Path) -> Option<PathBuf> {
         }
     }
     find_sekiro_in_steam()
+}
+
+/// Returns true if the bytes look like the "Sekiro Online" mod's `dinput8.dll`.
+fn is_sekiro_online(bytes: &[u8]) -> bool {
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+    contains(bytes, b"SekiroOnlineLog.txt") || contains(bytes, b"Sekiro Online")
+}
+
+/// What start-up recovery must do about a leftover `dinput8.dll.coop-disabled`.
+#[derive(Debug, PartialEq, Eq)]
+enum Recovery {
+    Nothing,
+    /// Only the aside file exists: rename it back to `dinput8.dll`.
+    Restore,
+    /// Both files exist: refuse to touch either.
+    Conflict,
+}
+
+fn recovery_action(dll_exists: bool, aside_exists: bool) -> Recovery {
+    match (dll_exists, aside_exists) {
+        (false, true) => Recovery::Restore,
+        (true, true) => Recovery::Conflict,
+        _ => Recovery::Nothing,
+    }
+}
+
+/// Keeps a renamed `dinput8.dll` out of the way and puts it back on `restore()` or drop.
+struct Dinput8Aside {
+    from: PathBuf,
+    to: PathBuf,
+    restored: bool,
+}
+
+impl Dinput8Aside {
+    /// Renames the aside file back to its original name. Safe to call repeatedly.
+    fn restore(&mut self) -> Result<(), String> {
+        if self.restored {
+            return Ok(());
+        }
+        fs::rename(&self.to, &self.from).map_err(|e| {
+            format!(
+                "Could not rename '{}' back to '{}': {e}",
+                self.to.display(),
+                self.from.display()
+            )
+        })?;
+        self.restored = true;
+        Ok(())
+    }
+}
+
+impl Drop for Dinput8Aside {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// Moves the "Sekiro Online" `dinput8.dll` aside so it is not loaded by the co-op process.
+/// Any other `dinput8.dll` is left alone. Recovers from a previous interrupted launch first.
+fn set_aside(game_dir: &Path) -> Result<Option<Dinput8Aside>, String> {
+    let dll = game_dir.join(DINPUT8_NAME);
+    let aside = game_dir.join(DINPUT8_ASIDE_NAME);
+
+    match recovery_action(dll.exists(), aside.exists()) {
+        Recovery::Nothing => {}
+        Recovery::Restore => {
+            fs::rename(&aside, &dll).map_err(|e| {
+                format!(
+                    "Could not restore '{}' to '{}' (left over from an earlier co-op launch): {e}",
+                    aside.display(),
+                    dll.display()
+                )
+            })?;
+        }
+        Recovery::Conflict => {
+            return Err(format!(
+                "Both '{}' and '{}' exist in the game folder.\n\n\
+                 Keep only one of the two files (delete or rename the other), then start the launcher again. \
+                 Nothing was changed.",
+                DINPUT8_NAME, DINPUT8_ASIDE_NAME
+            ));
+        }
+    }
+
+    if !dll.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(&dll).map_err(|e| format!("Could not read '{}': {e}", dll.display()))?;
+    if !is_sekiro_online(&bytes) {
+        return Ok(None);
+    }
+    fs::rename(&dll, &aside).map_err(|e| {
+        format!(
+            "Could not temporarily move the Sekiro Online '{}' out of the way: {e}\n\n\
+             Close anything using that file and try again.",
+            dll.display()
+        )
+    })?;
+    Ok(Some(Dinput8Aside { from: dll, to: aside, restored: false }))
 }
 
 fn build_cmd_line(exe_path: &Path, extra_args: &[String]) -> String {
@@ -528,6 +640,10 @@ fn launch() -> Result<(), String> {
     si.cb = size_of::<StartupInfoW>() as u32;
     let mut pi: ProcessInformation = unsafe { MaybeUninit::zeroed().assume_init() };
 
+    // Declared before `child` so that on any early return the child is terminated first and
+    // the aside file is restored afterwards (locals drop in reverse declaration order).
+    let mut aside = set_aside(game_dir)?;
+
     let ok = unsafe {
         CreateProcessW(
             app_w.as_ptr(),
@@ -564,7 +680,18 @@ fn launch() -> Result<(), String> {
         resumed: false,
     };
 
-    inject_and_resume(&mut child, &dll_path)
+    inject_and_resume(&mut child, &dll_path)?;
+
+    // The remote LoadLibraryW already returned, so static imports (DINPUT8.dll) are resolved.
+    if let Some(guard) = aside.as_mut() {
+        if let Err(why) = guard.restore() {
+            show_warning(&format!(
+                "The game was started, but the Sekiro Online file could not be put back.\n\n{why}\n\n\
+                 Please rename '{DINPUT8_ASIDE_NAME}' back to '{DINPUT8_NAME}' in the game folder."
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn main() {
@@ -666,6 +793,120 @@ mod tests {
                 PathBuf::from(r"E:\MoreGames"),
             ]
         );
+    }
+
+    #[test]
+    fn detects_sekiro_online_markers() {
+        assert!(is_sekiro_online(b"MZ\0\0 xx SekiroOnlineLog.txt yy"));
+        assert!(is_sekiro_online(b"abc Sekiro Online def"));
+        assert!(!is_sekiro_online(b"MZ some other dinput8 proxy, Sekiro only"));
+        assert!(!is_sekiro_online(b""));
+        assert!(!is_sekiro_online(b"SekiroOnline"));
+    }
+
+    #[test]
+    fn recovery_action_covers_all_states() {
+        assert_eq!(recovery_action(false, false), Recovery::Nothing);
+        assert_eq!(recovery_action(true, false), Recovery::Nothing);
+        assert_eq!(recovery_action(false, true), Recovery::Restore);
+        assert_eq!(recovery_action(true, true), Recovery::Conflict);
+    }
+
+    #[test]
+    fn set_aside_moves_sekiro_online_and_drop_restores() {
+        let root = temp_dir("aside-online");
+        let dll = root.join(DINPUT8_NAME);
+        let aside = root.join(DINPUT8_ASIDE_NAME);
+        fs::write(&dll, b"MZ SekiroOnlineLog.txt").unwrap();
+
+        let guard = set_aside(&root).unwrap().expect("should move the file aside");
+        assert!(!dll.exists());
+        assert!(aside.exists());
+
+        drop(guard);
+        assert!(dll.exists());
+        assert!(!aside.exists());
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ SekiroOnlineLog.txt");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn explicit_restore_is_idempotent() {
+        let root = temp_dir("aside-restore");
+        let dll = root.join(DINPUT8_NAME);
+        fs::write(&dll, b"Sekiro Online").unwrap();
+
+        let mut guard = set_aside(&root).unwrap().unwrap();
+        guard.restore().unwrap();
+        guard.restore().unwrap();
+        assert!(dll.exists());
+        drop(guard);
+        assert!(dll.exists());
+        assert!(!root.join(DINPUT8_ASIDE_NAME).exists());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn set_aside_leaves_other_dinput8_alone() {
+        let root = temp_dir("aside-other");
+        let dll = root.join(DINPUT8_NAME);
+        fs::write(&dll, b"MZ some mod loader").unwrap();
+
+        assert!(set_aside(&root).unwrap().is_none());
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ some mod loader");
+        assert!(!root.join(DINPUT8_ASIDE_NAME).exists());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn set_aside_without_dinput8_does_nothing() {
+        let root = temp_dir("aside-none");
+        assert!(set_aside(&root).unwrap().is_none());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn set_aside_recovers_leftover_aside_file() {
+        let root = temp_dir("aside-recover");
+        let dll = root.join(DINPUT8_NAME);
+        let aside = root.join(DINPUT8_ASIDE_NAME);
+        fs::write(&aside, b"MZ some mod loader").unwrap();
+
+        assert!(set_aside(&root).unwrap().is_none());
+        assert!(!aside.exists());
+        assert_eq!(fs::read(&dll).unwrap(), b"MZ some mod loader");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn set_aside_recovers_leftover_sekiro_online_and_moves_it_again() {
+        let root = temp_dir("aside-recover-online");
+        let dll = root.join(DINPUT8_NAME);
+        let aside = root.join(DINPUT8_ASIDE_NAME);
+        fs::write(&aside, b"Sekiro Online").unwrap();
+
+        let guard = set_aside(&root).unwrap().expect("restored then moved aside again");
+        assert!(!dll.exists());
+        assert!(aside.exists());
+        drop(guard);
+        assert!(dll.exists());
+        assert!(!aside.exists());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn set_aside_errors_when_both_files_exist_and_touches_nothing() {
+        let root = temp_dir("aside-both");
+        let dll = root.join(DINPUT8_NAME);
+        let aside = root.join(DINPUT8_ASIDE_NAME);
+        fs::write(&dll, b"SekiroOnlineLog.txt").unwrap();
+        fs::write(&aside, b"other").unwrap();
+
+        let err = set_aside(&root).err().expect("must refuse");
+        assert!(err.contains(DINPUT8_NAME) && err.contains(DINPUT8_ASIDE_NAME));
+        assert_eq!(fs::read(&dll).unwrap(), b"SekiroOnlineLog.txt");
+        assert_eq!(fs::read(&aside).unwrap(), b"other");
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
