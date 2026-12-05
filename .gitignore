@@ -18,3 +18,4 @@
 # work/
 target-public/
 target-test/
+dist/

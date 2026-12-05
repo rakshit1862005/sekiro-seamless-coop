@@ -228,7 +228,7 @@ fn post(f: impl FnOnce(&mut Commands)) {
 /// 1.3.6-beta: Verified boss/miniboss/Great Serpent/Raven deathblow & single-player lockout
 /// hardening (client stealth/event claims on untouched minibosses & c5010, Type-5 deathblow
 /// guard, long-throw lock extension up to 12 s) and player-to-player consumable/upgrade item drop & pickup.
-pub const MOD_VERSION: &str = "1.3.6-wolf-preview.9";
+pub const MOD_VERSION: &str = "1.3.6-wolf-preview.9-net.1";
 
 const YELLOW: [f32; 4] = [1.0, 0.85, 0.3, 1.0];
 /// Nameplate: full opacity up to this distance, then slowly lighter.
