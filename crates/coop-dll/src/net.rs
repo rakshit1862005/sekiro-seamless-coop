@@ -2059,10 +2059,10 @@ mod tests {
     fn lan_status_shows_the_real_lan_address() {
         let ip = |t: &str| t.parse::<Ipv4Addr>().unwrap();
         // This PC: a cable-less adapter next to the Wi-Fi.
-        assert_eq!(lan_status_ips(vec![ip("169.254.83.107"), ip("192.168.1.15")]), vec![ip("192.168.1.15")]);
+        assert_eq!(lan_status_ips(vec![ip("169.254.10.20"), ip("192.168.1.20")]), vec![ip("192.168.1.20")]);
         // Only a link-local address: shown (better than nothing).
-        assert_eq!(lan_status_ips(vec![ip("169.254.83.107")]), vec![ip("169.254.83.107")]);
-        assert_eq!(lan_status_ips(vec![ip("192.168.1.15"), ip("10.0.0.5"), ip("192.168.1.15")]), vec![ip("10.0.0.5"), ip("192.168.1.15")]);
+        assert_eq!(lan_status_ips(vec![ip("169.254.10.20")]), vec![ip("169.254.10.20")]);
+        assert_eq!(lan_status_ips(vec![ip("192.168.1.20"), ip("10.0.0.5"), ip("192.168.1.20")]), vec![ip("10.0.0.5"), ip("192.168.1.20")]);
         assert!(lan_status_ips(Vec::new()).is_empty());
     }
 

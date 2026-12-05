@@ -488,16 +488,16 @@ mod tests {
     #[test]
     fn real_lan_addresses_beat_link_local_and_loopback() {
         let at = |ip: &str| SocketAddr::new(ip.parse().unwrap(), 28100);
-        assert_eq!(address_rank("192.168.1.15".parse().unwrap()), 0);
+        assert_eq!(address_rank("192.168.1.20".parse().unwrap()), 0);
         assert_eq!(address_rank("10.0.0.2".parse().unwrap()), 0);
-        assert_eq!(address_rank("169.254.83.107".parse().unwrap()), 1);
+        assert_eq!(address_rank("169.254.10.20".parse().unwrap()), 1);
         assert_eq!(address_rank("127.0.0.1".parse().unwrap()), 2);
         assert_eq!(address_rank("fe80::1".parse().unwrap()), 1);
         // The live case: the host heard through a link-local adapter and the real LAN.
-        assert!(better(at("192.168.1.15"), at("169.254.83.107")));
-        assert!(!better(at("169.254.83.107"), at("192.168.1.15")));
-        assert!(better(at("169.254.83.107"), at("127.0.0.1")));
-        assert!(better(at("10.0.0.2"), at("192.168.1.15")), "same rank: lower address");
+        assert!(better(at("192.168.1.20"), at("169.254.10.20")));
+        assert!(!better(at("169.254.10.20"), at("192.168.1.20")));
+        assert!(better(at("169.254.10.20"), at("127.0.0.1")));
+        assert!(better(at("10.0.0.2"), at("192.168.1.20")), "same rank: lower address");
     }
 
     const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
