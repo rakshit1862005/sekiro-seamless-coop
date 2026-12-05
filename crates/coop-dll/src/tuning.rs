@@ -37,8 +37,29 @@ pub static WORLD_ON_JOIN: AtomicBool = AtomicBool::new(true);
 /// Client: position smoothing per frame in percent (35 = old value).
 pub static ENEMY_SMOOTH_PCT: AtomicU32 = AtomicU32::new(20);
 
+/// LAN (`transport = lan`): the network adds about 1 ms and almost no jitter, so the buffers
+/// that hide internet jitter shrink and the snapshot caps rise to the frame rate. These only
+/// apply on the LAN; over the internet the settings are used as they are.
+pub const LAN_GHOST_DELAY_MS: u32 = 33;
+/// Host NetAI records come every 40 ms (enemies.rs NETAI_EVERY): one interval plus a little.
+pub const LAN_ENEMY_DELAY_MS: u32 = 50;
+pub const LAN_RELAY_SNAPSHOT_HZ: u32 = 60;
+pub const LAN_SNAPSHOT_HZ_MULTI: u32 = 120;
+
+/// A smoothing delay: on the LAN at most `lan_max` (a smaller setting stays).
+fn lan_delay(setting: u32, lan_max: u32, lan: bool) -> u32 {
+    if lan { setting.min(lan_max) } else { setting }
+}
+
+/// A rate cap: on the LAN at least `lan_min` (a higher setting stays).
+fn lan_rate(setting: u32, lan_min: u32, lan: bool) -> u32 {
+    if lan { setting.max(lan_min) } else { setting }
+}
+
+/// How far behind the remote player's snapshots the ghost / overlay position is drawn (the
+/// native remote, the default, is driven by the friend's own game packets and has no buffer).
 pub fn ghost_delay_ms() -> u32 {
-    GHOST_DELAY_MS.load(Ordering::Relaxed)
+    lan_delay(GHOST_DELAY_MS.load(Ordering::Relaxed), LAN_GHOST_DELAY_MS, crate::settings::lan_mode())
 }
 pub fn ghost_angle() -> bool {
     GHOST_ANGLE.load(Ordering::Relaxed)
@@ -285,7 +306,7 @@ pub fn spectate_recenter_s() -> u32 {
 pub static ENEMY_DELAY_MS: AtomicU32 = AtomicU32::new(120);
 
 pub fn enemy_delay_ms() -> u32 {
-    ENEMY_DELAY_MS.load(Ordering::Relaxed)
+    lan_delay(ENEMY_DELAY_MS.load(Ordering::Relaxed), LAN_ENEMY_DELAY_MS, crate::settings::lan_mode())
 }
 
 /// Ghost look: 0 = game's phantom look, 1 = solid (own vtable + shader value
@@ -431,10 +452,10 @@ pub fn max_players() -> u8 {
     MAX_PLAYERS.load(Ordering::Relaxed).clamp(2, crate::peers::MAX_PLAYERS as u8)
 }
 pub fn relay_snapshot_hz() -> u32 {
-    RELAY_SNAPSHOT_HZ.load(Ordering::Relaxed)
+    lan_rate(RELAY_SNAPSHOT_HZ.load(Ordering::Relaxed), LAN_RELAY_SNAPSHOT_HZ, crate::settings::lan_mode())
 }
 pub fn snapshot_hz_multi() -> u32 {
-    SNAPSHOT_HZ_MULTI.load(Ordering::Relaxed)
+    lan_rate(SNAPSHOT_HZ_MULTI.load(Ordering::Relaxed), LAN_SNAPSHOT_HZ_MULTI, crate::settings::lan_mode())
 }
 pub fn scaling_count() -> u8 {
     SCALING_COUNT.load(Ordering::Relaxed)
@@ -457,4 +478,28 @@ pub fn native_session() -> bool {
 }
 pub fn native_session_stage() -> u8 {
     NATIVE_SESSION_STAGE.load(Ordering::Relaxed).clamp(1, crate::nsession::MAX_STAGE)
+}
+
+#[cfg(test)]
+mod lan_tests {
+    use super::*;
+
+    #[test]
+    fn lan_mode_shortens_buffers_and_raises_rates_only_on_the_lan() {
+        // Internet: the settings as they are.
+        assert_eq!(lan_delay(80, LAN_GHOST_DELAY_MS, false), 80);
+        assert_eq!(lan_rate(30, LAN_RELAY_SNAPSHOT_HZ, false), 30);
+        // LAN: the defaults shrink / rise.
+        assert_eq!(lan_delay(80, LAN_GHOST_DELAY_MS, true), 33);
+        assert_eq!(lan_delay(120, LAN_ENEMY_DELAY_MS, true), 50);
+        assert_eq!(lan_rate(30, LAN_RELAY_SNAPSHOT_HZ, true), 60);
+        assert_eq!(lan_rate(60, LAN_SNAPSHOT_HZ_MULTI, true), 120);
+        // A player's own smaller delay / higher rate is kept.
+        assert_eq!(lan_delay(0, LAN_GHOST_DELAY_MS, true), 0);
+        assert_eq!(lan_delay(20, LAN_ENEMY_DELAY_MS, true), 20);
+        assert_eq!(lan_rate(120, LAN_RELAY_SNAPSHOT_HZ, true), 120);
+        // Within the settings' own ranges (0..250 ms, 10..120 / 20..120 Hz).
+        assert!(LAN_ENEMY_DELAY_MS > 40, "one NetAI interval (enemies.rs NETAI_EVERY) must fit");
+        assert!(LAN_RELAY_SNAPSHOT_HZ <= 120 && LAN_SNAPSHOT_HZ_MULTI <= 120);
+    }
 }

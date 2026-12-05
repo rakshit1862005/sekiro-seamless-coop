@@ -12,6 +12,10 @@
 //! - UDP (internet): the host listens on `udp_port` and opens it with UPnP; STUN finds its
 //!   internet address (the join code goes to `udp_join_code.txt`), and it can punch holes
 //!   toward joiners (`udp_punch_peers`). The joiner connects to `udp_host_address`.
+//! - LAN (same network, `transport = lan`): the host listens on `udp_port` and answers LAN
+//!   discovery queries carrying its password's key (`coop_net::lan::LanHost`); a joiner
+//!   without `udp_host_address` broadcasts queries (`LanSeeker`) and, once a host answers,
+//!   opens the normal client session to it. Nothing goes to the internet (no STUN, no UPnP).
 //! - Debug `loopback` runs host and client inside one game, with the remote side fed our
 //!   own snapshots delayed by `LOOPBACK_DELAY`: the puppet then replays you one second late.
 //!   That tests the whole pipeline on one PC. With the native remote option on it also
@@ -37,6 +41,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use coop_net::lan::{LanHost, LanSeeker, LanStatsHandle};
 use coop_net::nat::{NatHandle, NatStatus, NatTransport};
 use coop_net::upnp::{self, Mapping};
 use coop_net::{
@@ -46,7 +51,7 @@ use coop_net::{
 pub use crate::peers::PeerId;
 use crate::peers::MAX_PLAYERS;
 use crate::game::Chr;
-use crate::settings::{self, NetSettings};
+use crate::settings::{self, NetSettings, TransportSetting};
 
 /// What the co-op items (or `auto_connect`) ask of the session.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -258,6 +263,10 @@ struct UdpOpen {
     peer: Option<SocketAddr>,
     /// Our internet address (STUN) and hole punching on the session's socket.
     nat: Option<NatHandle>,
+    /// LAN host: how many discovery queries were answered / had another password.
+    lan: Option<LanStatsHandle>,
+    /// LAN joiner without an address: the search (the session opens once a host answers).
+    seeker: Option<LanSeeker>,
 }
 
 /// The display name: the setting, else "Wolf".
@@ -320,29 +329,73 @@ fn wine_install_id() -> String {
     .clone()
 }
 
-/// A UDP session on `bind`, with the echo peers' queues beside the socket when `hub` is set.
-/// With `nat` (the STUN servers, possibly none) the socket sits behind a `NatTransport`: it
-/// learns our internet address and can punch holes toward `udp_punch_peers`.
+/// What sits between a session and its socket.
+enum Layer<'a> {
+    /// Nothing (debug loopback, LAN joiner).
+    Plain,
+    /// Internet: STUN with these servers (possibly none) and hole punching (`NatTransport`).
+    Nat(&'a [String]),
+    /// LAN host: answers discovery queries that carry our password's key (`LanHost`).
+    LanHost,
+}
+
+/// A UDP session on `bind`, with the echo peers' queues beside the socket when `hub` is set,
+/// behind `layer`.
 fn udp_session(
     bind: SocketAddr,
     role: Role,
     cfg: &NetSettings,
     name: &str,
     hub: Option<&Hub>,
-    nat: Option<&[String]>,
-) -> io::Result<(Session, Option<NatHandle>)> {
+    layer: Layer<'_>,
+) -> io::Result<(Session, Option<NatHandle>, Option<LanStatsHandle>)> {
     let sock = UdpSocket::bind(bind)?;
     sock.set_nonblocking(true)?;
-    let (inner, handle): (Box<dyn Datagram + Send>, Option<NatHandle>) = match nat {
-        Some(servers) => {
+    if let Err(e) = coop_net::set_socket_buffers(&sock, coop_net::SOCKET_BUFFER_BYTES) {
+        log::line(&format!("net: socket buffers stay at the Windows default: {e}"));
+    }
+    let (inner, nat, lan): (Box<dyn Datagram + Send>, Option<NatHandle>, Option<LanStatsHandle>) = match layer {
+        Layer::Plain => (Box::new(sock), None, None),
+        Layer::Nat(servers) => {
             let (t, h) = NatTransport::new(Box::new(sock), servers);
-            (Box::new(t), Some(h))
+            (Box::new(t), Some(h), None)
         }
-        None => (Box::new(sock), None),
+        Layer::LanHost => {
+            let t = LanHost::new(Box::new(sock), &cfg.password, name);
+            let stats = t.stats_handle();
+            (Box::new(t), None, Some(stats))
+        }
     };
     let mut s = Session::with_transport(wrap(inner, hub), role, &cfg.password, name);
     s.set_uid(udp_uid());
-    Ok((s, handle))
+    Ok((s, nat, lan))
+}
+
+/// A client session to `host`. Our own port is `udp_port` when it is free, so our code (for
+/// the host's udp_punch_peers) stays the same between sessions; else any free port.
+fn open_client(cfg: &NetSettings, host: SocketAddr, name: &str, layer: Layer<'_>) -> Result<(Session, Option<NatHandle>), String> {
+    let fixed = SocketAddr::from(([0, 0, 0, 0], cfg.udp_port));
+    let servers: Option<Vec<String>> = match &layer {
+        Layer::Nat(s) => Some(s.to_vec()),
+        _ => None,
+    };
+    let again = || match &servers {
+        Some(s) => Layer::Nat(s),
+        None => Layer::Plain,
+    };
+    // No echo peers on a joiner (they only run while we host).
+    let (session, nat, _) = match udp_session(fixed, Role::Client { host }, cfg, name, None, layer) {
+        Ok(s) => s,
+        Err(e) => {
+            log::line(&format!("net: UDP port {} not free for joining ({e}), using a random port", cfg.udp_port));
+            let any = SocketAddr::from(([0, 0, 0, 0], 0));
+            udp_session(any, Role::Client { host }, cfg, name, None, again()).map_err(|e| format!("could not open a UDP socket: {e}"))?
+        }
+    };
+    if let Ok(local) = session.local_addr() {
+        log::line(&format!("net: joining {host} from local UDP port {}", local.port()));
+    }
+    Ok((session, nat))
 }
 
 fn open_udp(cfg: &NetSettings, want: Want, name: &str, hub: Option<&Hub>) -> Result<UdpOpen, String> {
@@ -351,37 +404,37 @@ fn open_udp(cfg: &NetSettings, want: Want, name: &str, hub: Option<&Hub>) -> Res
         Want::Join => false,
         Want::Auto => cfg.udp_host_address.trim().is_empty(),
     };
+    let lan = cfg.transport == TransportSetting::Lan;
+    let stun = cfg.stun_server_list();
     if host {
         let listen = SocketAddr::from(([0, 0, 0, 0], cfg.udp_port));
-        let (session, nat) = udp_session(listen, Role::Host, cfg, name, hub, Some(&cfg.stun_server_list()))
+        let layer = if lan { Layer::LanHost } else { Layer::Nat(&stun) };
+        let (session, nat, lan_stats) = udp_session(listen, Role::Host, cfg, name, hub, layer)
             .map_err(|e| format!("could not open UDP port {}: {e}", cfg.udp_port))?;
         // Test builds: the friend's play.cmd downloads our DLL BEFORE his game
         // starts, so serve it from the moment we host, not once in the world
         // (live 2026-10-23: he launched while we were still loading).
         #[cfg(feature = "testsync")]
         crate::testsync::start_http_server();
-        Ok(UdpOpen { session, role: RoleState::Host, upnp: Some(start_upnp(cfg.udp_port)), peer: None, nat })
+        // LAN: nothing to open in a router.
+        let upnp = (!lan).then(|| start_upnp(cfg.udp_port));
+        Ok(UdpOpen { session, role: RoleState::Host, upnp, peer: None, nat, lan: lan_stats, seeker: None })
+    } else if lan && cfg.udp_host_address.trim().is_empty() {
+        // LAN without an address: search first; `lan_tick` opens the session to the host that
+        // answers. Until then the session is an inert placeholder (it can neither send nor
+        // receive anything).
+        let seeker = LanSeeker::new(&cfg.password, cfg.udp_port, &[]).map_err(|e| format!("could not open the LAN search socket: {e}"))?;
+        let targets: Vec<String> = seeker.targets().iter().map(SocketAddr::to_string).collect();
+        log::line(&format!("net: LAN search for a host, queries to [{}]", targets.join(", ")));
+        let nowhere = SocketAddr::from(([0, 0, 0, 0], 0));
+        let placeholder = Session::with_transport(Box::new(Inert), Role::Client { host: nowhere }, &cfg.password, name);
+        Ok(UdpOpen { session: placeholder, role: RoleState::Client, upnp: None, peer: None, nat: None, lan: None, seeker: Some(seeker) })
     } else {
         let host = parse_udp_address(&cfg.udp_host_address, cfg.udp_port)
             .ok_or_else(|| "udp_host_address is missing or not an IP address".to_owned())?;
-        let stun = cfg.stun_server_list();
-        // Our own port is `udp_port` when it is free, so our code (for the host's
-        // udp_punch_peers) stays the same between sessions; else any free port.
-        // No echo peers on a joiner (they only run while we host).
-        let fixed = SocketAddr::from(([0, 0, 0, 0], cfg.udp_port));
-        let (session, nat) = match udp_session(fixed, Role::Client { host }, cfg, name, None, Some(&stun)) {
-            Ok(s) => s,
-            Err(e) => {
-                log::line(&format!("net: UDP port {} not free for joining ({e}), using a random port", cfg.udp_port));
-                let any = SocketAddr::from(([0, 0, 0, 0], 0));
-                udp_session(any, Role::Client { host }, cfg, name, None, Some(&stun))
-                    .map_err(|e| format!("could not open a UDP socket: {e}"))?
-            }
-        };
-        if let Ok(local) = session.local_addr() {
-            log::line(&format!("net: joining {host} from local UDP port {}", local.port()));
-        }
-        Ok(UdpOpen { session, role: RoleState::Client, upnp: None, peer: Some(host), nat })
+        let layer = if lan { Layer::Plain } else { Layer::Nat(&stun) };
+        let (session, nat) = open_client(cfg, host, name, layer)?;
+        Ok(UdpOpen { session, role: RoleState::Client, upnp: None, peer: Some(host), nat, lan: None, seeker: None })
     }
 }
 
@@ -827,6 +880,15 @@ pub struct Net {
     upnp: Option<Arc<Mutex<UpnpState>>>,
     /// UDP: our internet address (STUN) and hole punching on the session's socket.
     nat: Option<NatHandle>,
+    /// LAN host: discovery queries answered / with another password.
+    lan_stats: Option<LanStatsHandle>,
+    /// LAN host: this PC's network addresses, for the status line (read once).
+    lan_ips: Vec<Ipv4Addr>,
+    /// LAN joiner: the search, until a host answers (then the real session replaces the
+    /// placeholder), and when it started.
+    lan_seek: Option<(LanSeeker, Instant)>,
+    /// LAN joiner: the name of the host that answered.
+    lan_host: Option<String>,
     /// The `udp_punch_peers` change counter last applied to `nat` (`u64::MAX`: none yet).
     punch_gen: u64,
     /// The STUN status last logged.
@@ -970,6 +1032,10 @@ impl Net {
             own_name: DEFAULT_NAME.to_owned(),
             upnp: None,
             nat: None,
+            lan_stats: None,
+            lan_ips: Vec::new(),
+            lan_seek: None,
+            lan_host: None,
             punch_gen: u64::MAX,
             nat_logged: None,
             code_file: None,
@@ -995,6 +1061,11 @@ impl Net {
         net.upnp = u.upnp;
         net.udp_peer = u.peer;
         net.nat = u.nat;
+        if u.lan.is_some() {
+            net.lan_ips = coop_net::lan::local_ipv4s().into_iter().map(|(ip, _)| ip).collect();
+        }
+        net.lan_stats = u.lan;
+        net.lan_seek = u.seeker.map(|s| (s, Instant::now()));
         net
     }
 
@@ -1003,7 +1074,7 @@ impl Net {
     fn loopback(cfg: NetSettings) -> Option<Self> {
         let local: SocketAddr = format!("127.0.0.1:{}", cfg.udp_port).parse().unwrap();
         let (hub, extra) = EchoPeer::hub_of((cfg.loopback_peers as usize).saturating_sub(1), 1, &cfg);
-        let made = udp_session(local, Role::Host, &cfg, "loopback-host", hub.as_ref(), None).and_then(|(h, _)| {
+        let made = udp_session(local, Role::Host, &cfg, "loopback-host", hub.as_ref(), Layer::Plain).and_then(|(h, _, _)| {
             let peer = Session::new("127.0.0.1:0".parse().unwrap(), Role::Client { host: local }, &cfg.password, "loopback-echo")?;
             Ok((h, peer))
         });
@@ -1056,6 +1127,7 @@ impl Net {
     pub fn on_frame(&mut self, player: Option<Chr>, anim: i32, motion: &mut crate::motion::Motion) {
         let now = Instant::now();
         self.nat_tick();
+        self.lan_tick(now);
 
         self.hkb_inbox.clear();
         // Enemy states are consumed in this same frame (enemies.rs runs after
@@ -1478,7 +1550,7 @@ impl Net {
     pub fn status_text(&self) -> String {
         use coop_net::State;
         let age = self.compat().and_then(|p| p.remote).map(|(at, _)| Instant::now().duration_since(at).as_millis());
-        let label = "UDP";
+        let label = if self.cfg.transport == TransportSetting::Lan { "LAN" } else { "UDP" };
         match self.session.state() {
             // 3+ players: every peer's name (and ping where it has its own link).
             State::Connected if self.peer_count() > 1 => {
@@ -1509,7 +1581,16 @@ impl Net {
             return e.clone();
         }
         match self.role {
+            RoleState::Host if self.lan_stats.is_some() => self.lan_host_text(),
             RoleState::Host => self.join_info().unwrap_or_else(|| "hosting - waiting for a companion".into()),
+            RoleState::Client if let Some((_, since)) = &self.lan_seek => format!(
+                "searching your network for a companion's world... ({} s; same password, transport = lan on both PCs)",
+                since.elapsed().as_secs()
+            ),
+            RoleState::Client if let Some(name) = &self.lan_host => format!(
+                "joining {name}'s world at {} (LAN)...",
+                self.udp_peer.map_or_else(String::new, |a| a.to_string())
+            ),
             RoleState::Client => format!(
                 "searching for host at {} (UDP)...{}",
                 self.udp_peer.map_or_else(String::new, |a| a.to_string()),
@@ -1664,6 +1745,35 @@ impl Net {
             ),
             _ => String::new(),
         }
+    }
+
+    /// LAN joiner: queries the network until a host with our password answers, then opens the
+    /// normal client session to it (as if its address had been typed). Once per frame.
+    fn lan_tick(&mut self, now: Instant) {
+        let Some((seeker, _)) = self.lan_seek.as_mut() else { return };
+        let Some(found) = seeker.poll(now) else { return };
+        self.lan_seek = None;
+        log::line(&format!("net: LAN host {:?} answered from {}", found.name, found.host));
+        match open_client(&self.cfg, found.host, &self.own_name, Layer::Plain) {
+            Ok((session, _)) => {
+                self.session = session;
+                self.udp_peer = Some(found.host);
+                self.lan_host = Some(found.name);
+            }
+            Err(e) => {
+                log::line(&format!("net: {e}"));
+                self.error = Some(e);
+            }
+        }
+    }
+
+    /// LAN host status: where we are and whether anyone searched.
+    fn lan_host_text(&self) -> String {
+        let ips: Vec<String> = self.lan_ips.iter().map(Ipv4Addr::to_string).collect();
+        let at = if ips.is_empty() { format!("port {}", self.cfg.udp_port) } else { format!("{} port {}", ips.join(" / "), self.cfg.udp_port) };
+        let stats = self.lan_stats.as_ref().map(LanStatsHandle::get).unwrap_or_default();
+        let other = if stats.other_key > 0 { format!(", {} search(es) with another password", stats.other_key) } else { String::new() };
+        format!("LAN host on {at} - waiting; Kindred Charm on your network finds this world{other}")
     }
 
     /// Once per frame: the live `udp_punch_peers` list, the STUN log line, the code files.

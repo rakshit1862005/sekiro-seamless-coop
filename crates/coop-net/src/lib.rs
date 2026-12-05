@@ -1,5 +1,6 @@
 //! Platform-independent co-op networking (host-testable: `cargo test -p coop-net`).
 
+pub mod lan;
 pub mod nat;
 pub mod protocol;
 pub mod session;
@@ -12,7 +13,7 @@ pub use protocol::{
     NETAI_ACTION_LEN, NETAI_BEHAVIOR_LEN, NETAI_MOVE_LEN, NetAiEntry, Packet, PostureState, Snapshot, decode_flag_dump,
     encode_flag_dump,
 };
-pub use transport::{Datagram, Inert};
+pub use transport::{Datagram, Inert, SOCKET_BUFFER_BYTES, set_socket_buffers};
 pub use session::{
     EVENT_RESEND_EVERY, Event, LeaveWhy, MAX_PENDING_EVENTS, PING_EVERY, RejectReason, Role, Session, State,
 };

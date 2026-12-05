@@ -184,8 +184,7 @@ fn store_net_atomics(net: &NetSettings) {
     );
 }
 
-/// `transport = lan` (read every frame by the items).
-#[allow(dead_code)] // LAN mode: used by items.rs in the next step
+/// `transport = lan` (read every frame by the items and the tuning getters).
 pub fn lan_mode() -> bool {
     TRANSPORT.load(Relaxed) == 1
 }

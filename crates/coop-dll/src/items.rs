@@ -797,6 +797,7 @@ impl State {
         let no_password = settings::net().password.is_empty();
         match kind {
             Kind::Host | Kind::Join if no_password => None,
+            Kind::Join if needs_address() => None,
             Kind::Host if connected => Some("Resync the world? Both of you will rest."),
             Kind::Join if connected => None,
             Kind::Host if link == Link::Hosting && intent == Some(Intent::Host) => None,
@@ -822,6 +823,9 @@ impl State {
             Kind::Host | Kind::Join if no_password => {
                 "Set a password in sekiro_coop_settings.ini first.".into()
             }
+            Kind::Join if !connected && needs_address() => {
+                "Put the host's join code in udp_host_address (sekiro_coop_settings.ini) first, or use transport = lan on the same network.".into()
+            }
             // Already connected: the Bell resyncs the world (both players rest), after the
             // dialog's yes, or (no dialog) confirmed by a second use within 5 s.
             Kind::Host if connected && confirmed => {
@@ -844,7 +848,11 @@ impl State {
             }
             Kind::Join => {
                 net::set_intent(Intent::Join);
-                "Searching for a companion's world...".into()
+                if settings::lan_mode() {
+                    "Searching your network for a companion's world...".into()
+                } else {
+                    "Searching for a companion's world...".into()
+                }
             }
             Kind::Leave if link == Link::Off && !matches!(intent, Some(Intent::Host | Intent::Join)) => {
                 "You are not in co-op.".into()
@@ -960,6 +968,12 @@ impl State {
             self.refresh_stage();
         }
     }
+}
+
+/// Internet mode (`transport = udp`) without `udp_host_address`: a joiner has nobody to call.
+/// (LAN mode searches the network instead.)
+fn needs_address() -> bool {
+    !settings::lan_mode() && settings::net().udp_host_address.trim().is_empty()
 }
 
 /// Once per frame on the game thread, before the rest of the mod.
